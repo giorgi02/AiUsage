@@ -1,0 +1,464 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod providers;
+mod util;
+
+use providers::Provider;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Mutex};
+use std::time::{Duration, Instant};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::TrayIconBuilder;
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State, WebviewWindow, WindowEvent};
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
+
+const VERSION_CHECK_EVERY: Duration = Duration::from_secs(6 * 3600);
+
+#[derive(Serialize, Deserialize, Default, Clone)]
+#[serde(rename_all = "camelCase")]
+struct Config {
+    x: Option<i32>,
+    y: Option<i32>,
+    /// Seconds between usage refreshes (min 60, default 180).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    refresh_secs: Option<u64>,
+    /// Float above other windows instead of sitting on the desktop.
+    #[serde(default)]
+    on_top: bool,
+}
+
+fn apply_on_top(window: &WebviewWindow, on_top: bool) {
+    let _ = window.set_always_on_bottom(!on_top);
+    let _ = window.set_always_on_top(on_top);
+}
+
+#[derive(Default)]
+struct Ui {
+    expanded: bool,
+    shown: bool,
+    /// Collapsed size in logical px, as measured by the page.
+    base: (f64, f64),
+    /// Collapsed top-left in physical px.
+    pos: Option<(i32, i32)>,
+}
+
+struct Shared {
+    providers: Mutex<Vec<Provider>>,
+    /// Wakes the worker to refresh limits and re-check versions now.
+    refresh_tx: mpsc::Sender<()>,
+    ui: Mutex<Ui>,
+    cfg: Mutex<Config>,
+    cfg_path: PathBuf,
+    save_gen: AtomicU64,
+}
+
+impl Shared {
+    fn refresh_now(&self) {
+        let _ = self.refresh_tx.send(());
+    }
+    fn save_cfg(&self) {
+        let c = self.cfg.lock().unwrap().clone();
+        if let Some(d) = self.cfg_path.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        if let Ok(b) = serde_json::to_vec_pretty(&c) {
+            let _ = std::fs::write(&self.cfg_path, b);
+        }
+    }
+}
+
+fn emit(app: &AppHandle) {
+    let list = app.state::<Shared>().providers.lock().unwrap().clone();
+    let _ = app.emit("snapshot", list);
+}
+
+fn with_provider(app: &AppHandle, id: &str, f: impl FnOnce(&mut Provider)) {
+    {
+        let s = app.state::<Shared>();
+        let mut list = s.providers.lock().unwrap();
+        if let Some(p) = list.iter_mut().find(|p| p.id == id) {
+            f(p);
+        }
+    }
+    emit(app);
+}
+
+// ---------------------------------------------------------------- background polling
+
+fn worker(app: AppHandle, rx: mpsc::Receiver<()>) {
+    let mut last_versions: Option<Instant> = None;
+    loop {
+        let every = {
+            let s = app.state::<Shared>();
+            let secs = s.cfg.lock().unwrap().refresh_secs.unwrap_or(180).max(60);
+            Duration::from_secs(secs)
+        };
+        let versions = last_versions.is_none_or(|t| t.elapsed() >= VERSION_CHECK_EVERY);
+        if versions {
+            last_versions = Some(Instant::now());
+        }
+        cycle(&app, versions);
+
+        match rx.recv_timeout(every) {
+            Ok(()) => {
+                // Coalesce clicks that piled up while the cycle was running.
+                while rx.try_recv().is_ok() {}
+                last_versions = None;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
+fn cycle(app: &AppHandle, versions: bool) {
+    let ids: Vec<String> = {
+        let s = app.state::<Shared>();
+        let list = s.providers.lock().unwrap();
+        list.iter().map(|p| p.id.clone()).collect()
+    };
+    std::thread::scope(|scope| {
+        for id in &ids {
+            scope.spawn(move || {
+                if util::find_bin(id).is_none() {
+                    with_provider(app, id, |p| {
+                        p.installed = false;
+                        p.loading = false;
+                    });
+                    return;
+                }
+                let limits = providers::fetch_limits(id);
+                let now = util::now();
+                with_provider(app, id, |p| {
+                    p.installed = true;
+                    p.loading = false;
+                    match limits {
+                        Some(Ok(l)) => {
+                            if l.plan.is_some() {
+                                p.plan = l.plan;
+                            }
+                            p.groups = l.groups;
+                            p.error = None;
+                            p.updated_at = Some(now);
+                        }
+                        // Keep the last good numbers, just flag the error.
+                        Some(Err(e)) => p.error = Some(e),
+                        None => {}
+                    }
+                });
+                if versions {
+                    let v = providers::fetch_version(id);
+                    with_provider(app, id, |p| apply_version(p, v));
+                }
+            });
+        }
+    });
+}
+
+fn apply_version(p: &mut Provider, v: providers::VersionInfo) {
+    p.update_available = v.update_available();
+    if v.current.is_some() {
+        p.version = v.current;
+    }
+    p.latest = v.latest;
+}
+
+// ---------------------------------------------------------------- commands
+
+#[tauri::command]
+fn get_snapshot(state: State<Shared>) -> Vec<Provider> {
+    state.providers.lock().unwrap().clone()
+}
+
+#[tauri::command]
+fn refresh(state: State<Shared>) {
+    state.refresh_now();
+}
+
+#[tauri::command]
+fn run_update(app: AppHandle, id: String) {
+    with_provider(&app, &id, |p| {
+        p.updating = true;
+        p.update_error = None;
+    });
+    std::thread::spawn(move || {
+        let result = providers::run_update(&id);
+        let v = providers::fetch_version(&id);
+        with_provider(&app, &id, |p| {
+            p.updating = false;
+            p.update_error = result.err();
+            apply_version(p, v);
+        });
+    });
+}
+
+/// Moves and resizes in one step so the widget doesn't visibly jump when the popup
+/// opens towards the left.
+fn set_bounds(window: &WebviewWindow, x: i32, y: i32, w: u32, h: u32) {
+    #[cfg(windows)]
+    if let Ok(hwnd) = window.hwnd() {
+        #[link(name = "user32")]
+        extern "system" {
+            fn SetWindowPos(hwnd: isize, after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
+        }
+        const SWP_NOZORDER: u32 = 0x0004;
+        const SWP_NOACTIVATE: u32 = 0x0010;
+        unsafe { SetWindowPos(hwnd.0 as isize, 0, x, y, w as i32, h as i32, SWP_NOZORDER | SWP_NOACTIVATE) };
+        return;
+    }
+    let _ = window.set_position(PhysicalPosition::new(x, y));
+    let _ = window.set_size(PhysicalSize::new(w, h));
+}
+
+/// While the widget is just a column of rings, ask WebView2 to trim its memory.
+fn set_memory_low(window: &WebviewWindow, low: bool) {
+    #[cfg(windows)]
+    let _ = window.with_webview(move |wv| {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+        };
+        use windows_core::Interface;
+        let level = if low {
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+        } else {
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+        };
+        unsafe {
+            if let Ok(core) = wv.controller().CoreWebView2() {
+                if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
+                    let _ = core19.SetMemoryUsageTargetLevel(level);
+                }
+            }
+        }
+    });
+    #[cfg(not(windows))]
+    let _ = (window, low);
+}
+
+fn scale(window: &WebviewWindow) -> f64 {
+    window.scale_factor().unwrap_or(1.0)
+}
+
+fn px(v: f64, sf: f64) -> u32 {
+    (v * sf).round().max(1.0) as u32
+}
+
+fn on_some_monitor(window: &WebviewWindow, x: i32, y: i32) -> bool {
+    window.available_monitors().unwrap_or_default().iter().any(|m| {
+        let (p, s) = (m.position(), m.size());
+        x >= p.x && y >= p.y && x < p.x + s.width as i32 - 20 && y < p.y + s.height as i32 - 20
+    })
+}
+
+fn default_pos(window: &WebviewWindow, w: f64, sf: f64) -> (i32, i32) {
+    match window.primary_monitor().ok().flatten() {
+        Some(m) => {
+            let (p, s) = (m.position(), m.size());
+            (p.x + s.width as i32 - ((w + 24.0) * sf) as i32, p.y + (160.0 * sf) as i32)
+        }
+        None => (100, 100),
+    }
+}
+
+/// The page reports its collapsed size; the first call also places and shows the window.
+#[tauri::command]
+fn set_base(window: WebviewWindow, state: State<Shared>, w: f64, h: f64) {
+    let sf = scale(&window);
+    let (pos, expanded, first) = {
+        let mut ui = state.ui.lock().unwrap();
+        ui.base = (w, h);
+        if ui.pos.is_none() {
+            let saved = {
+                let cfg = state.cfg.lock().unwrap();
+                cfg.x.zip(cfg.y)
+            };
+            let saved = saved.filter(|&(x, y)| on_some_monitor(&window, x, y));
+            ui.pos = Some(saved.unwrap_or_else(|| default_pos(&window, w, sf)));
+        }
+        let first = !ui.shown;
+        ui.shown = true;
+        (ui.pos.unwrap(), ui.expanded, first)
+    };
+    if !expanded {
+        set_bounds(&window, pos.0, pos.1, px(w, sf), px(h, sf));
+    }
+    if first {
+        let _ = window.show();
+    }
+}
+
+/// Should the popup open to the left (not enough room on the right)?
+#[tauri::command]
+fn plan_expand(window: WebviewWindow, state: State<Shared>, w: f64) -> bool {
+    let sf = scale(&window);
+    let x = state.ui.lock().unwrap().pos.map_or(0, |p| p.0);
+    match window.current_monitor().ok().flatten() {
+        Some(m) => x + px(w, sf) as i32 > m.position().x + m.size().width as i32,
+        None => false,
+    }
+}
+
+#[tauri::command]
+fn expand(window: WebviewWindow, state: State<Shared>, w: f64, h: f64, left: bool) {
+    let sf = scale(&window);
+    let (pos, base) = {
+        let mut ui = state.ui.lock().unwrap();
+        ui.expanded = true;
+        (ui.pos.unwrap_or((0, 0)), ui.base)
+    };
+    let x = if left { pos.0 + px(base.0, sf) as i32 - px(w, sf) as i32 } else { pos.0 };
+    set_bounds(&window, x, pos.1, px(w, sf), px(h, sf));
+    set_memory_low(&window, false);
+}
+
+#[tauri::command]
+fn collapse(window: WebviewWindow, state: State<Shared>) {
+    let sf = scale(&window);
+    let (pos, base) = {
+        let mut ui = state.ui.lock().unwrap();
+        ui.expanded = false;
+        (ui.pos.unwrap_or((0, 0)), ui.base)
+    };
+    set_bounds(&window, pos.0, pos.1, px(base.0, sf), px(base.1, sf));
+    set_memory_low(&window, true);
+}
+
+#[tauri::command]
+fn start_drag(window: WebviewWindow) {
+    let _ = window.start_dragging();
+}
+
+// ---------------------------------------------------------------- window position persistence
+
+fn on_moved(app: &AppHandle, x: i32, y: i32) {
+    let gen = {
+        let s = app.state::<Shared>();
+        let mut ui = s.ui.lock().unwrap();
+        // Our own expand/collapse moves are not user moves.
+        if ui.expanded || !ui.shown {
+            return;
+        }
+        ui.pos = Some((x, y));
+        s.save_gen.fetch_add(1, Ordering::SeqCst) + 1
+    };
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(800));
+        let s = app.state::<Shared>();
+        if s.save_gen.load(Ordering::SeqCst) != gen {
+            return; // a newer move superseded this one
+        }
+        {
+            let mut c = s.cfg.lock().unwrap();
+            c.x = Some(x);
+            c.y = Some(y);
+        }
+        s.save_cfg();
+    });
+}
+
+// ---------------------------------------------------------------- tray
+
+fn build_tray(app: &AppHandle) -> tauri::Result<()> {
+    let refresh = MenuItem::with_id(app, "refresh", "Refresh now", true, None::<&str>)?;
+    let show = CheckMenuItem::with_id(app, "show", "Show widget", true, true, None::<&str>)?;
+    let auto_on = app.autolaunch().is_enabled().unwrap_or(false);
+    let on_top = app.state::<Shared>().cfg.lock().unwrap().on_top;
+    let top = CheckMenuItem::with_id(app, "on_top", "Keep on top", true, on_top, None::<&str>)?;
+    let auto = CheckMenuItem::with_id(app, "autostart", "Start with system", true, auto_on, None::<&str>)?;
+    let sep = PredefinedMenuItem::separator(app)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&refresh, &show, &top, &auto, &sep, &quit])?;
+
+    let mut tray = TrayIconBuilder::with_id("tray")
+        .tooltip("AI Usage")
+        .menu(&menu)
+        .show_menu_on_left_click(true)
+        .on_menu_event(move |app, ev| match ev.id().as_ref() {
+            "refresh" => app.state::<Shared>().refresh_now(),
+            "show" => {
+                if let Some(w) = app.get_webview_window("main") {
+                    let visible = w.is_visible().unwrap_or(true);
+                    let _ = if visible { w.hide() } else { w.show() };
+                    let _ = show.set_checked(!visible);
+                }
+            }
+            "on_top" => {
+                let s = app.state::<Shared>();
+                let on = {
+                    let mut c = s.cfg.lock().unwrap();
+                    c.on_top = !c.on_top;
+                    c.on_top
+                };
+                s.save_cfg();
+                if let Some(w) = app.get_webview_window("main") {
+                    apply_on_top(&w, on);
+                }
+                let _ = top.set_checked(on);
+            }
+            "autostart" => {
+                let al = app.autolaunch();
+                let on = al.is_enabled().unwrap_or(false);
+                let _ = if on { al.disable() } else { al.enable() };
+                let _ = auto.set_checked(al.is_enabled().unwrap_or(!on));
+            }
+            "quit" => app.exit(0),
+            _ => {}
+        });
+    if let Some(icon) = app.default_window_icon() {
+        tray = tray.icon(icon.clone());
+    }
+    tray.build(app)?;
+    Ok(())
+}
+
+fn main() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|_, _, _| {}))
+        .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, None))
+        .invoke_handler(tauri::generate_handler![
+            get_snapshot,
+            refresh,
+            run_update,
+            set_base,
+            plan_expand,
+            expand,
+            collapse,
+            start_drag
+        ])
+        .setup(|app| {
+            let cfg_path = app.path().app_config_dir()?.join("config.json");
+            let cfg: Config = std::fs::read(&cfg_path)
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or_default();
+            if cfg.on_top {
+                if let Some(w) = app.get_webview_window("main") {
+                    apply_on_top(&w, true);
+                }
+            }
+            let (tx, rx) = mpsc::channel();
+            app.manage(Shared {
+                providers: Mutex::new(providers::initial()),
+                refresh_tx: tx,
+                ui: Mutex::new(Ui::default()),
+                cfg: Mutex::new(cfg),
+                cfg_path,
+                save_gen: AtomicU64::new(0),
+            });
+            build_tray(app.handle())?;
+            let handle = app.handle().clone();
+            std::thread::spawn(move || worker(handle, rx));
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::Moved(p) = event {
+                on_moved(window.app_handle(), p.x, p.y);
+            }
+        })
+        .run(tauri::generate_context!())
+        .expect("error while running AI Usage");
+}
