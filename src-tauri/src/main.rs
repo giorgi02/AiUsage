@@ -27,6 +27,9 @@ struct Config {
     /// Float above other windows instead of sitting on the desktop.
     #[serde(default)]
     on_top: bool,
+    /// Lay the icons out in a row instead of a column.
+    #[serde(default)]
+    horizontal: bool,
 }
 
 fn apply_on_top(window: &WebviewWindow, on_top: bool) {
@@ -253,6 +256,15 @@ fn on_some_monitor(window: &WebviewWindow, x: i32, y: i32) -> bool {
     })
 }
 
+/// The monitor containing physical point (x, y), else the window's current one.
+fn monitor_at(window: &WebviewWindow, x: i32, y: i32) -> Option<tauri::Monitor> {
+    let hit = window.available_monitors().unwrap_or_default().into_iter().find(|m| {
+        let (p, s) = (m.position(), m.size());
+        x >= p.x && y >= p.y && x < p.x + s.width as i32 && y < p.y + s.height as i32
+    });
+    hit.or_else(|| window.current_monitor().ok().flatten())
+}
+
 fn default_pos(window: &WebviewWindow, w: f64, sf: f64) -> (i32, i32) {
     match window.primary_monitor().ok().flatten() {
         Some(m) => {
@@ -278,6 +290,14 @@ fn set_base(window: WebviewWindow, state: State<Shared>, w: f64, h: f64) {
             let saved = saved.filter(|&(x, y)| on_some_monitor(&window, x, y));
             ui.pos = Some(saved.unwrap_or_else(|| default_pos(&window, w, sf)));
         }
+        // A new size (e.g. after switching orientation) must not push the widget off-screen.
+        let (mut x, mut y) = ui.pos.unwrap();
+        if let Some(m) = monitor_at(&window, x, y) {
+            let wa = m.work_area();
+            x = x.min(wa.position.x + wa.size.width as i32 - px(w, sf) as i32).max(wa.position.x);
+            y = y.min(wa.position.y + wa.size.height as i32 - px(h, sf) as i32).max(wa.position.y);
+            ui.pos = Some((x, y));
+        }
         let first = !ui.shown;
         ui.shown = true;
         (ui.pos.unwrap(), ui.expanded, first)
@@ -290,19 +310,25 @@ fn set_base(window: WebviewWindow, state: State<Shared>, w: f64, h: f64) {
     }
 }
 
-/// Should the popup open to the left (not enough room on the right)?
+/// Which way should a `w`×`h` expansion grow: `(left, up)`. It grows left/up only
+/// when there isn't enough room on the right/below.
 #[tauri::command]
-fn plan_expand(window: WebviewWindow, state: State<Shared>, w: f64) -> bool {
+fn plan_expand(window: WebviewWindow, state: State<Shared>, w: f64, h: f64) -> (bool, bool) {
     let sf = scale(&window);
-    let x = state.ui.lock().unwrap().pos.map_or(0, |p| p.0);
+    let (x, y) = state.ui.lock().unwrap().pos.unwrap_or((0, 0));
     match window.current_monitor().ok().flatten() {
-        Some(m) => x + px(w, sf) as i32 > m.position().x + m.size().width as i32,
-        None => false,
+        Some(m) => {
+            let left = x + px(w, sf) as i32 > m.position().x + m.size().width as i32;
+            let wa = m.work_area();
+            let up = y + px(h, sf) as i32 > wa.position.y + wa.size.height as i32;
+            (left, up)
+        }
+        None => (false, false),
     }
 }
 
 #[tauri::command]
-fn expand(window: WebviewWindow, state: State<Shared>, w: f64, h: f64, left: bool) {
+fn expand(window: WebviewWindow, state: State<Shared>, w: f64, h: f64, left: bool, up: bool) {
     let sf = scale(&window);
     let (pos, base) = {
         let mut ui = state.ui.lock().unwrap();
@@ -310,7 +336,8 @@ fn expand(window: WebviewWindow, state: State<Shared>, w: f64, h: f64, left: boo
         (ui.pos.unwrap_or((0, 0)), ui.base)
     };
     let x = if left { pos.0 + px(base.0, sf) as i32 - px(w, sf) as i32 } else { pos.0 };
-    set_bounds(&window, x, pos.1, px(w, sf), px(h, sf));
+    let y = if up { pos.1 + px(base.1, sf) as i32 - px(h, sf) as i32 } else { pos.1 };
+    set_bounds(&window, x, y, px(w, sf), px(h, sf));
     set_memory_low(&window, false);
 }
 
@@ -324,6 +351,11 @@ fn collapse(window: WebviewWindow, state: State<Shared>) {
     };
     set_bounds(&window, pos.0, pos.1, px(base.0, sf), px(base.1, sf));
     set_memory_low(&window, true);
+}
+
+#[tauri::command]
+fn get_horizontal(state: State<Shared>) -> bool {
+    state.cfg.lock().unwrap().horizontal
 }
 
 #[tauri::command]
@@ -368,10 +400,12 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let auto_on = app.autolaunch().is_enabled().unwrap_or(false);
     let on_top = app.state::<Shared>().cfg.lock().unwrap().on_top;
     let top = CheckMenuItem::with_id(app, "on_top", "Keep on top", true, on_top, None::<&str>)?;
+    let horizontal = app.state::<Shared>().cfg.lock().unwrap().horizontal;
+    let horiz = CheckMenuItem::with_id(app, "horizontal", "Horizontal layout", true, horizontal, None::<&str>)?;
     let auto = CheckMenuItem::with_id(app, "autostart", "Start with system", true, auto_on, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&refresh, &show, &top, &auto, &sep, &quit])?;
+    let menu = Menu::with_items(app, &[&refresh, &show, &top, &horiz, &auto, &sep, &quit])?;
 
     let mut tray = TrayIconBuilder::with_id("tray")
         .tooltip("AI Usage")
@@ -398,6 +432,18 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
                     apply_on_top(&w, on);
                 }
                 let _ = top.set_checked(on);
+            }
+            "horizontal" => {
+                let s = app.state::<Shared>();
+                let on = {
+                    let mut c = s.cfg.lock().unwrap();
+                    c.horizontal = !c.horizontal;
+                    c.horizontal
+                };
+                s.save_cfg();
+                // The page re-lays itself out and reports the new size via set_base.
+                let _ = app.emit("orientation", on);
+                let _ = horiz.set_checked(on);
             }
             "autostart" => {
                 let al = app.autolaunch();
@@ -427,6 +473,7 @@ fn main() {
             plan_expand,
             expand,
             collapse,
+            get_horizontal,
             start_drag
         ])
         .setup(|app| {

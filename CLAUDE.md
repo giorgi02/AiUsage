@@ -33,7 +33,7 @@ A plain `cargo build --release` does **not** embed the frontend. Use `npx tauri 
   - None of these calls sends prompts to a model, so the widget doesn't consume usage.
   - Version checks use npm dist-tags for Claude and Codex (Claude respects `autoUpdatesChannel` in `~/.claude/settings.json`) and `grok update --check --json` for Grok. agy has no version check. Updates run `<cli> update`.
 - **`src-tauri/src/main.rs`**:
-  - Shared state, a background `worker` thread that refreshes every `refreshSecs` (default 180, minimum 60) and checks versions every 6 hours, the tray menu, and config persistence (`%APPDATA%\dev.aiusage.widget\config.json`: `x`, `y`, `onTop`, `refreshSecs`).
+  - Shared state, a background `worker` thread that refreshes every `refreshSecs` (default 180, minimum 60) and checks versions every 6 hours, the tray menu, and config persistence (`%APPDATA%\dev.aiusage.widget\config.json`: `x`, `y`, `onTop`, `horizontal`, `refreshSecs`). The tray's "Horizontal layout" item flips `horizontal` and emits an `orientation` event; the page adds `body.horiz` (icons in a row) and re-reports its size.
   - Each provider is fetched on its own scoped thread. After every change the backend pushes the full provider list to the page as a `snapshot` event.
   - A failed fetch keeps the previous groups and only sets `error`.
 - **`src-tauri/src/util.rs`**: CLI discovery (`find_bin` searches PATH plus each harness's default install directory), process runner with a timeout and no console window, HTTP GET (ureq), and ISO-date and version parsing.
@@ -41,11 +41,11 @@ A plain `cargo build --release` does **not** embed the frontend. Use `npx tauri 
 
 ### Window geometry handshake (spans app.js ↔ main.rs)
 
-The window is exactly as large as the icon column. When the popup opens, it grows.
+The window is exactly as large as the icon bar (`#col`, a column or, with `body.horiz`, a row). When the popup opens, it grows: beside the column, or below/above the row.
 
-1. The page measures `#col` and calls `set_base(w, h)` in logical px. The first call positions the window and shows it.
-2. On hover, `plan_expand(W)` decides whether the popup opens to the left. If so, the page adds `body.left` so the column stays in the same place on screen.
-3. `expand(W, H, left)` moves and resizes the window in one Win32 `SetWindowPos` call so it doesn't flicker. `collapse` restores the base size.
+1. The page measures `#col` and calls `set_base(w, h)` in logical px. The first call positions the window and shows it. Every call clamps the position into the monitor's work area, so a size change (e.g. switching orientation) can't push it off-screen.
+2. On hover, `plan_expand(W, H)` returns `(left, up)`: whether the window must grow to the left / upwards. The page adds `body.left` / `body.up` (`up` is used only in horizontal mode) so the bar stays in the same place on screen.
+3. `expand(W, H, left, up)` moves and resizes the window in one Win32 `SetWindowPos` call so it doesn't flicker. `collapse` restores the base size.
 
 The backend stores the position in physical px and the sizes in logical px. `expand` and `collapse` also switch WebView2's memory target between NORMAL and LOW. Window moves caused by expand and collapse are ignored by the position saver (`on_moved`).
 

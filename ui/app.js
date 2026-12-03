@@ -16,6 +16,8 @@ let expanded = false;
 let curH = 0;
 let baseKey = '';
 let collapseTimer = 0;
+let horiz = false;    // icons in a row, popup above/below instead of beside
+let ready = false;    // orientation known; don't size the window before that
 
 const now = () => Date.now() / 1000;
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -68,6 +70,7 @@ function ring(r, w, full) {
 }
 
 function renderList() {
+  if (!ready) return;
   const shown = providers.filter((p) => p.installed);
   list.innerHTML = shown.map((p) => {
     const rings = p.limitsSupported
@@ -122,25 +125,44 @@ function renderPop() {
   pop.innerHTML = h;
 }
 
+/** Positions the popup in a W×H window: beside the column, or above/below the row. */
+function placePop(W, H, ph) {
+  const cls = document.body.classList;
+  if (horiz) {
+    const colX = cls.contains('left') ? W - col.offsetWidth : 0;
+    const x = colX + hoverEl.offsetLeft - 4;
+    pop.style.left = `${Math.min(Math.max(0, x), W - POP_W)}px`;
+    pop.style.top = cls.contains('up') ? '0px' : `${col.offsetHeight + GAP}px`;
+  } else {
+    pop.style.left = '';
+    pop.style.top = `${Math.min(Math.max(0, hoverEl.offsetTop - 4), H - ph)}px`;
+  }
+}
+
 /** Sizes the window to fit the popup next to the hovered icon. */
 async function layoutPop() {
   if (!hoverId || !hoverEl) return;
   pop.style.visibility = 'hidden';
   pop.hidden = false;
-  const ph = pop.offsetHeight, baseH = col.offsetHeight;
-  const H = Math.max(baseH, ph);
-  const W = col.offsetWidth + GAP + POP_W;
-  pop.style.top = `${Math.min(Math.max(0, hoverEl.offsetTop - 4), H - ph)}px`;
+  const ph = pop.offsetHeight, baseW = col.offsetWidth, baseH = col.offsetHeight;
+  const W = horiz ? Math.max(baseW, POP_W) : baseW + GAP + POP_W;
+  const H = horiz ? baseH + GAP + ph : Math.max(baseH, ph);
+  const cls = document.body.classList;
   if (!expanded) {
     expanded = true;
-    const left = await invoke('plan_expand', { w: W });
-    // While the window is still column-sized this class change is invisible.
-    document.body.classList.toggle('left', left);
-    await invoke('expand', { w: W, h: H, left });
+    const [left, up] = await invoke('plan_expand', { w: W, h: H });
+    // While the window is still bar-sized these class changes are invisible.
+    cls.toggle('left', left);
+    cls.toggle('up', horiz && up);
+    placePop(W, H, ph);
+    await invoke('expand', { w: W, h: H, left, up: horiz && up });
     curH = H;
-  } else if (H !== curH) {
-    curH = H;
-    await invoke('expand', { w: W, h: H, left: document.body.classList.contains('left') });
+  } else {
+    placePop(W, H, ph);
+    if (H !== curH) {
+      curH = H;
+      await invoke('expand', { w: W, h: H, left: cls.contains('left'), up: cls.contains('up') });
+    }
   }
   if (hoverId) pop.style.visibility = '';
 }
@@ -162,7 +184,14 @@ async function collapse() {
   expanded = false;
   curH = 0;
   await invoke('collapse');
-  document.body.classList.remove('left');
+  document.body.classList.remove('left', 'up');
+}
+
+function setOrientation(h) {
+  horiz = h;
+  ready = true;
+  document.body.classList.toggle('horiz', h);
+  renderList();
 }
 
 list.addEventListener('mouseover', (e) => {
@@ -199,9 +228,14 @@ listen('snapshot', (e) => {
   }
 });
 
-invoke('get_snapshot').then((ps) => {
+listen('orientation', async (e) => {
+  if (expanded) await collapse();
+  setOrientation(e.payload);
+});
+
+Promise.all([invoke('get_horizontal'), invoke('get_snapshot')]).then(([h, ps]) => {
   providers = ps;
-  renderList();
+  setOrientation(h);
 });
 
 // Countdowns and pace ticks move slowly; a cheap re-render now and then is enough.
