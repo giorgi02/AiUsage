@@ -1,10 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod gate;
 mod providers;
 mod util;
 
 use providers::Provider;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex};
@@ -14,7 +16,11 @@ use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State, WebviewWindow, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 
-const VERSION_CHECK_EVERY: Duration = Duration::from_secs(6 * 3600);
+const VERSION_CHECK_EVERY: Duration = Duration::from_secs(3600);
+/// No input for this long (or a locked session): stop polling until the user is back.
+const IDLE_PAUSE_SECS: u64 = 10 * 60;
+/// How often to look for the user's return while paused (one cheap syscall).
+const IDLE_CHECK: Duration = Duration::from_secs(15);
 
 #[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -77,38 +83,59 @@ fn emit(app: &AppHandle) {
     let _ = app.emit("snapshot", list);
 }
 
+/// Applies `f` to one provider and pushes a snapshot, unless nothing actually changed.
 fn with_provider(app: &AppHandle, id: &str, f: impl FnOnce(&mut Provider)) {
-    {
+    let changed = {
         let s = app.state::<Shared>();
         let mut list = s.providers.lock().unwrap();
-        if let Some(p) = list.iter_mut().find(|p| p.id == id) {
-            f(p);
+        match list.iter_mut().find(|p| p.id == id) {
+            Some(p) => {
+                let before = p.clone();
+                f(p);
+                *p != before
+            }
+            None => false,
         }
+    };
+    if changed {
+        emit(app);
     }
-    emit(app);
 }
 
 // ---------------------------------------------------------------- background polling
 
 fn worker(app: AppHandle, rx: mpsc::Receiver<()>) {
     let mut last_versions: Option<Instant> = None;
+    let mut gates: HashMap<String, gate::Gate> = {
+        let s = app.state::<Shared>();
+        let list = s.providers.lock().unwrap();
+        list.iter().map(|p| (p.id.clone(), gate::Gate::default())).collect()
+    };
+    // A "Refresh now" click (or the first cycle) bypasses activity gating.
+    let mut force = true;
     loop {
         let every = {
             let s = app.state::<Shared>();
             let secs = s.cfg.lock().unwrap().refresh_secs.unwrap_or(180).max(60);
             Duration::from_secs(secs)
         };
-        let versions = last_versions.is_none_or(|t| t.elapsed() >= VERSION_CHECK_EVERY);
-        if versions {
-            last_versions = Some(Instant::now());
+        // Nobody is looking while idle/locked; poll again once input comes back.
+        let paused = !force && util::idle_secs() >= IDLE_PAUSE_SECS;
+        if !paused {
+            let versions = last_versions.is_none_or(|t| t.elapsed() >= VERSION_CHECK_EVERY);
+            if versions {
+                last_versions = Some(Instant::now());
+            }
+            cycle(&app, versions, force, &mut gates);
+            force = false;
         }
-        cycle(&app, versions);
 
-        match rx.recv_timeout(every) {
+        match rx.recv_timeout(if paused { IDLE_CHECK } else { every }) {
             Ok(()) => {
                 // Coalesce clicks that piled up while the cycle was running.
                 while rx.try_recv().is_ok() {}
                 last_versions = None;
+                force = true;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -116,14 +143,15 @@ fn worker(app: AppHandle, rx: mpsc::Receiver<()>) {
     }
 }
 
-fn cycle(app: &AppHandle, versions: bool) {
-    let ids: Vec<String> = {
-        let s = app.state::<Shared>();
-        let list = s.providers.lock().unwrap();
-        list.iter().map(|p| p.id.clone()).collect()
-    };
+/// Earliest reset time still ahead of `now`: when it passes, the numbers jump back up.
+fn next_reset(groups: &[providers::Group], now: i64) -> Option<i64> {
+    groups.iter().flat_map(|g| &g.windows).filter_map(|w| w.resets_at).filter(|&t| t > now).min()
+}
+
+fn cycle(app: &AppHandle, versions: bool, force: bool, gates: &mut HashMap<String, gate::Gate>) {
     std::thread::scope(|scope| {
-        for id in &ids {
+        for (id, gate) in gates.iter_mut() {
+            let id = id.as_str();
             scope.spawn(move || {
                 if util::find_bin(id).is_none() {
                     with_provider(app, id, |p| {
@@ -132,7 +160,20 @@ fn cycle(app: &AppHandle, versions: bool) {
                     });
                     return;
                 }
-                let limits = providers::fetch_limits(id);
+                let now = util::now();
+                let policy = gate::policy(id);
+                let sig = gate::activity(id);
+                let limits = if gate.due(now, sig, policy, force) {
+                    let l = providers::fetch_limits(id);
+                    match &l {
+                        Some(Ok(l)) => gate.record(now, sig, true, next_reset(&l.groups, now)),
+                        Some(Err(_)) => gate.record(now, sig, false, None),
+                        None => {}
+                    }
+                    l
+                } else {
+                    None // nothing new since the last good fetch; keep showing it
+                };
                 let now = util::now();
                 with_provider(app, id, |p| {
                     p.installed = true;

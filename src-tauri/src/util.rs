@@ -1,6 +1,8 @@
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub fn now() -> i64 {
@@ -15,9 +17,28 @@ pub fn home() -> PathBuf {
     std::env::var_os(var).map(PathBuf::from).unwrap_or_default()
 }
 
-/// Finds a CLI on PATH, falling back to the default install locations of each harness
-/// (GUI apps on macOS/Linux often start with a minimal PATH).
+/// Finds a CLI (cached). A cached path is re-resolved only once it stops existing, so an
+/// uninstall/reinstall elsewhere is still picked up.
 pub fn find_bin(name: &str) -> Option<PathBuf> {
+    static CACHE: OnceLock<Mutex<HashMap<String, PathBuf>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(p) = cache.lock().unwrap().get(name) {
+        if p.is_file() {
+            return Some(p.clone());
+        }
+    }
+    let found = search_bin(name);
+    let mut c = cache.lock().unwrap();
+    match &found {
+        Some(p) => c.insert(name.to_string(), p.clone()),
+        None => c.remove(name),
+    };
+    found
+}
+
+/// Searches PATH, falling back to the default install locations of each harness
+/// (GUI apps on macOS/Linux often start with a minimal PATH).
+fn search_bin(name: &str) -> Option<PathBuf> {
     let exts: &[&str] = if cfg!(windows) { &[".exe", ".cmd", ""] } else { &[""] };
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).collect())
@@ -65,7 +86,16 @@ pub fn command(bin: &Path) -> Command {
 
 /// Runs a command with a timeout. Ok(stdout) on success, Err(short reason) otherwise.
 pub fn run(bin: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
-    let mut child = command(bin).args(args).spawn().map_err(|e| e.to_string())?;
+    run_env(bin, args, &[], timeout)
+}
+
+/// [`run`] with extra environment variables for the child.
+pub fn run_env(bin: &Path, args: &[&str], envs: &[(&str, &str)], timeout: Duration) -> Result<String, String> {
+    let mut child = command(bin)
+        .args(args)
+        .envs(envs.iter().copied())
+        .spawn()
+        .map_err(|e| e.to_string())?;
     let mut out = child.stdout.take().expect("piped stdout");
     let mut err = child.stderr.take().expect("piped stderr");
     let t_out = std::thread::spawn(move || {
@@ -118,6 +148,58 @@ pub fn http_get(url: &str, headers: &[(&str, &str)]) -> Result<(u16, String), St
     let status = resp.status().as_u16();
     let body = resp.body_mut().read_to_string().map_err(|e| e.to_string())?;
     Ok((status, body))
+}
+
+/// Newest file mtime (ms since epoch) under `dirs`, descending at most `depth` levels.
+pub fn newest_mtime(dirs: &[PathBuf], depth: u32) -> Option<u64> {
+    fn walk(dir: &Path, depth: u32, best: &mut Option<u64>) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            // On Windows the directory listing already carries type and mtime: no extra syscalls.
+            let Ok(md) = e.metadata() else { continue };
+            if md.is_dir() {
+                if depth > 1 {
+                    walk(&e.path(), depth - 1, best);
+                }
+            } else if let Ok(t) = md.modified() {
+                let ms = t.duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+                *best = (*best).max(Some(ms));
+            }
+        }
+    }
+    let mut best = None;
+    for d in dirs {
+        walk(d, depth, &mut best);
+    }
+    best
+}
+
+/// Seconds since the last keyboard/mouse input in this session (also grows while locked).
+#[cfg(windows)]
+pub fn idle_secs() -> u64 {
+    #[repr(C)]
+    struct LastInputInfo {
+        size: u32,
+        time: u32,
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetLastInputInfo(plii: *mut LastInputInfo) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetTickCount() -> u32;
+    }
+    let mut li = LastInputInfo { size: std::mem::size_of::<LastInputInfo>() as u32, time: 0 };
+    if unsafe { GetLastInputInfo(&mut li) } == 0 {
+        return 0;
+    }
+    (unsafe { GetTickCount() }.wrapping_sub(li.time) / 1000) as u64
+}
+
+#[cfg(not(windows))]
+pub fn idle_secs() -> u64 {
+    0
 }
 
 /// Parses `YYYY-MM-DDTHH:MM:SS[.frac][Z|±HH:MM]` into unix seconds.
@@ -193,6 +275,23 @@ mod tests {
         assert_eq!(parse_iso("1970-01-01T00:00:00Z"), Some(0));
         assert_eq!(parse_iso("2026-12-08T19:02:38Z"), Some(1_796_756_558));
         assert_eq!(parse_iso("2026-12-08T21:02:38.123+02:00"), Some(1_796_756_558));
+    }
+
+    #[test]
+    fn newest_mtime_respects_depth() {
+        let root = std::env::temp_dir().join(format!("aiusage-mtime-{}", std::process::id()));
+        let deep = root.join("a").join("b");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(root.join("a").join("x"), "1").unwrap();
+        std::fs::write(deep.join("y"), "2").unwrap();
+        let shallow = newest_mtime(std::slice::from_ref(&root), 1);
+        let two = newest_mtime(std::slice::from_ref(&root), 2);
+        let three = newest_mtime(std::slice::from_ref(&root), 3);
+        let missing = newest_mtime(&[root.join("nope")], 3);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(shallow, None, "files only live below depth 1");
+        assert!(two.is_some() && three >= two);
+        assert_eq!(missing, None);
     }
 
     #[test]

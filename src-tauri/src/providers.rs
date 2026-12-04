@@ -1,4 +1,4 @@
-use crate::util::{self, capitalize, find_bin, http_get, parse_iso, run};
+use crate::util::{self, capitalize, find_bin, http_get, parse_iso, run, run_env};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
@@ -9,9 +9,15 @@ use std::time::{Duration, Instant};
 const H5: i64 = 5 * 3600;
 const WEEK: i64 = 7 * 86400;
 
+/// For agy's background calls only (never for `agy update`). Without it, agy spawns its
+/// own detached `--bg-updater`, which runs `agy --version` without a hidden console:
+/// Windows then flashes an empty terminal window every ~15 minutes. agy compares the value
+/// with exactly "true" (case-sensitive); "1" is ignored.
+const AGY_QUIET: &[(&str, &str)] = &[("AGY_CLI_DISABLE_AUTO_UPDATE", "true")];
+
 /// One limit window. `kind` is "5h" / "weekly" for windows that drive the rings,
 /// anything else (e.g. "weekly-x" for per-model limits) is shown only in the popup.
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Win {
     pub label: String,
@@ -23,13 +29,13 @@ pub struct Win {
     pub window_secs: i64,
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Clone, PartialEq)]
 pub struct Group {
     pub name: Option<String>,
     pub windows: Vec<Win>,
 }
 
-#[derive(Serialize, Clone, Default)]
+#[derive(Serialize, Clone, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Provider {
     pub id: String,
@@ -338,7 +344,7 @@ fn codex() -> Result<Limits, String> {
 
 fn agy() -> Result<Limits, String> {
     let bin = find_bin("agy").ok_or("agy not found")?;
-    let out = run(&bin, &["usage", "--json"], Duration::from_secs(45))?;
+    let out = run_env(&bin, &["usage", "--json"], AGY_QUIET, Duration::from_secs(45))?;
     let v: Value =
         serde_json::from_str(out.trim()).map_err(|_| "Unexpected `agy usage` output".to_string())?;
     if let Some(s) = v["status"].as_str() {
@@ -386,8 +392,8 @@ fn agy() -> Result<Limits, String> {
 
 // ---------------------------------------------------------------- versions & updates
 
-fn local_version(bin: &std::path::Path) -> Option<String> {
-    run(bin, &["--version"], Duration::from_secs(20))
+fn local_version(bin: &std::path::Path, envs: &[(&str, &str)]) -> Option<String> {
+    run_env(bin, &["--version"], envs, Duration::from_secs(20))
         .ok()
         .and_then(|s| util::extract_version(&s))
 }
@@ -415,11 +421,11 @@ pub fn fetch_version(id: &str) -> VersionInfo {
     let Some(bin) = find_bin(id) else { return VersionInfo::default() };
     match id {
         "claude" => VersionInfo {
-            current: local_version(&bin),
+            current: local_version(&bin, &[]),
             latest: npm_dist_tag("@anthropic-ai/claude-code", &claude_channel()),
         },
         "codex" => VersionInfo {
-            current: local_version(&bin),
+            current: local_version(&bin, &[]),
             latest: npm_dist_tag("@openai/codex", "latest"),
         },
         "grok" => {
@@ -431,11 +437,12 @@ pub fn fetch_version(id: &str) -> VersionInfo {
                     current: v["currentVersion"].as_str().map(String::from),
                     latest: v["latestVersion"].as_str().map(String::from),
                 },
-                None => VersionInfo { current: local_version(&bin), latest: None },
+                None => VersionInfo { current: local_version(&bin, &[]), latest: None },
             }
         }
         // agy has no update-check command; only show the installed version.
-        _ => VersionInfo { current: local_version(&bin), latest: None },
+        "agy" => VersionInfo { current: local_version(&bin, AGY_QUIET), latest: None },
+        _ => VersionInfo { current: local_version(&bin, &[]), latest: None },
     }
 }
 
