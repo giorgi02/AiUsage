@@ -17,6 +17,11 @@ pub fn home() -> PathBuf {
     std::env::var_os(var).map(PathBuf::from).unwrap_or_default()
 }
 
+/// Codex's data directory (`CODEX_HOME`, else `~/.codex`).
+pub fn codex_home() -> PathBuf {
+    std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".codex"))
+}
+
 /// Finds a CLI (cached). A cached path is re-resolved only once it stops existing, so an
 /// uninstall/reinstall elsewhere is still picked up.
 pub fn find_bin(name: &str) -> Option<PathBuf> {
@@ -150,8 +155,13 @@ pub fn http_get(url: &str, headers: &[(&str, &str)]) -> Result<(u16, String), St
     Ok((status, body))
 }
 
-/// Newest file mtime (ms since epoch) under `dirs`, descending at most `depth` levels.
-pub fn newest_mtime(dirs: &[PathBuf], depth: u32) -> Option<u64> {
+/// Newest file mtime (ms since epoch) among `paths`: a file counts itself, a directory is
+/// searched at most `depth` levels down.
+pub fn newest_mtime(paths: &[PathBuf], depth: u32) -> Option<u64> {
+    fn mtime(md: &std::fs::Metadata) -> Option<u64> {
+        let t = md.modified().ok()?;
+        Some(t.duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0))
+    }
     fn walk(dir: &Path, depth: u32, best: &mut Option<u64>) {
         let Ok(rd) = std::fs::read_dir(dir) else { return };
         for e in rd.flatten() {
@@ -161,15 +171,18 @@ pub fn newest_mtime(dirs: &[PathBuf], depth: u32) -> Option<u64> {
                 if depth > 1 {
                     walk(&e.path(), depth - 1, best);
                 }
-            } else if let Ok(t) = md.modified() {
-                let ms = t.duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
-                *best = (*best).max(Some(ms));
+            } else {
+                *best = (*best).max(mtime(&md));
             }
         }
     }
     let mut best = None;
-    for d in dirs {
-        walk(d, depth, &mut best);
+    for p in paths {
+        match std::fs::metadata(p) {
+            Ok(md) if md.is_dir() => walk(p, depth, &mut best),
+            Ok(md) => best = best.max(mtime(&md)),
+            Err(_) => {}
+        }
     }
     best
 }
@@ -214,7 +227,9 @@ pub fn parse_iso(s: &str) -> Option<i64> {
     let off = match rest.chars().next() {
         Some(c @ ('+' | '-')) => {
             let hh: i64 = rest.get(1..3)?.parse().ok()?;
-            let mm: i64 = rest.get(4..6).and_then(|x| x.parse().ok()).unwrap_or(0);
+            // Minutes follow with or without a colon (+02:00 / +0200), or not at all.
+            let mm = rest.get(3..).unwrap_or("").trim_start_matches(':');
+            let mm: i64 = mm.get(..2).and_then(|x| x.parse().ok()).unwrap_or(0);
             let v = hh * 3600 + mm * 60;
             if c == '-' {
                 -v
@@ -275,6 +290,8 @@ mod tests {
         assert_eq!(parse_iso("1970-01-01T00:00:00Z"), Some(0));
         assert_eq!(parse_iso("2026-12-08T19:02:38Z"), Some(1_796_756_558));
         assert_eq!(parse_iso("2026-12-08T21:02:38.123+02:00"), Some(1_796_756_558));
+        assert_eq!(parse_iso("2026-12-08T21:02:38+0200"), Some(1_796_756_558));
+        assert_eq!(parse_iso("2026-12-08T13:32:38.5-05:30"), Some(1_796_756_558));
     }
 
     #[test]
@@ -288,7 +305,9 @@ mod tests {
         let two = newest_mtime(std::slice::from_ref(&root), 2);
         let three = newest_mtime(std::slice::from_ref(&root), 3);
         let missing = newest_mtime(&[root.join("nope")], 3);
+        let file = newest_mtime(&[root.join("a").join("x")], 0);
         std::fs::remove_dir_all(&root).unwrap();
+        assert!(file.is_some(), "a file path counts itself");
         assert_eq!(shallow, None, "files only live below depth 1");
         assert!(two.is_some() && three >= two);
         assert_eq!(missing, None);

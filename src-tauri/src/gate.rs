@@ -1,10 +1,11 @@
 //! Activity gating: decides whether a provider's CLI is worth calling this cycle.
 //!
-//! Spawning `codex app-server` or `agy usage` costs seconds of wall time and a burst of
-//! child processes, but their numbers only move when the harness is used (or a window
-//! resets). So each provider gets a cheap "activity signature" (newest mtime of its local
-//! session data); when it hasn't changed and the last data is fresh enough, the call is
-//! skipped. A max age keeps usage from other machines / the web from going stale forever.
+//! Spawning `agy usage` costs seconds of wall time and a burst of child processes, and even
+//! a plain HTTPS request is wasted when nothing moved: the numbers only change when the
+//! harness is used (or a window resets). So each provider gets a cheap "activity signature"
+//! (newest mtime of its local session data); when it hasn't changed and the last data is
+//! fresh enough, the call is skipped. A max age keeps usage from other machines / the web
+//! from going stale forever. A provider that keeps failing is retried less and less often.
 
 use crate::util;
 use std::path::PathBuf;
@@ -21,27 +22,42 @@ pub struct Policy {
 /// No gating: fetch every cycle.
 const ALWAYS: Policy = Policy { min_interval: 0, max_age: 0 };
 
+/// A failed fetch is retried after this long; every further failure doubles the wait.
+const RETRY_BASE: i64 = 60;
+const RETRY_MAX: i64 = 15 * 60;
+
 pub fn policy(id: &str) -> Policy {
     match id {
         // A cheap HTTPS GET, and Claude usage on claude.ai / desktop / mobile leaves no
         // local trace, so it stays on the normal refresh interval.
         "claude" => ALWAYS,
         "codex" => Policy { min_interval: 0, max_age: 30 * 60 },
+        // One weekly pool shared with grok.com, which leaves no local trace either, but it
+        // moves slowly: a look every 15 minutes is plenty when the CLI isn't in use.
+        "grok" => Policy { min_interval: 0, max_age: 15 * 60 },
         // `agy usage` boots a language server and the user's MCP servers each time.
         "agy" => Policy { min_interval: 6 * 60, max_age: 30 * 60 },
         _ => ALWAYS,
     }
 }
 
-/// Newest mtime (ms) of the local data the harness writes while it's being used.
+/// Newest mtime (ms) of the local data the harness writes while it's being used, plus its
+/// sign-in file: a new login is the one thing that can fix a failing fetch right away.
 /// `None` when there is nothing to look at (gating then relies on `max_age`).
 pub fn activity(id: &str) -> Option<u64> {
     let h = util::home();
-    let (dirs, depth): (Vec<PathBuf>, u32) = match id {
-        // sessions/YYYY/MM/DD/rollout-*.jsonl; `codex app-server` itself doesn't write here.
+    let (paths, depth): (Vec<PathBuf>, u32) = match id {
+        // Never gated (see `policy`); the signature only ends a failure backoff early.
+        "claude" => (vec![h.join(".claude").join(".credentials.json")], 0),
+        // sessions/YYYY/MM/DD/rollout-*.jsonl; reading the limits doesn't write here.
         "codex" => {
-            let base = std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| h.join(".codex"));
-            (vec![base.join("sessions")], 4)
+            let base = util::codex_home();
+            (vec![base.join("sessions"), base.join("auth.json")], 4)
+        }
+        // sessions/<cwd>/<session id>/*.jsonl
+        "grok" => {
+            let g = h.join(".grok");
+            (vec![g.join("sessions"), g.join("auth.json")], 3)
         }
         // One .db per conversation. `agy usage` doesn't touch these (its logs and summary
         // db live elsewhere), the CLI and the Antigravity app do.
@@ -56,7 +72,7 @@ pub fn activity(id: &str) -> Option<u64> {
         }
         _ => return None,
     };
-    util::newest_mtime(&dirs, depth)
+    util::newest_mtime(&paths, depth)
 }
 
 #[derive(Default)]
@@ -64,7 +80,12 @@ pub struct Gate {
     last_try: Option<i64>,
     last_ok: Option<i64>,
     ok: bool,
+    /// Failed tries in a row.
+    fails: u32,
+    /// Activity signature at the last good fetch.
     sig: Option<u64>,
+    /// Activity signature at the last try, good or not.
+    tried_sig: Option<u64>,
     /// Earliest reset time (unix s) still in the future at the last good fetch.
     next_reset: Option<i64>,
 }
@@ -80,7 +101,11 @@ impl Gate {
             return false;
         }
         if !self.ok {
-            return true; // retry failures on the normal cadence
+            // Retry on the next cycle, then back off while it keeps failing (signed out,
+            // rate-limited, offline). Local activity since the failed try, such as a new
+            // sign-in, is worth an immediate retry.
+            let wait = (RETRY_BASE << self.fails.saturating_sub(1).min(4)).min(RETRY_MAX);
+            return sig != self.tried_sig || now - tried >= wait;
         }
         if self.last_ok.is_none_or(|t| now - t >= p.max_age) {
             return true;
@@ -93,7 +118,9 @@ impl Gate {
 
     pub fn record(&mut self, now: i64, sig: Option<u64>, ok: bool, next_reset: Option<i64>) {
         self.last_try = Some(now);
+        self.tried_sig = sig;
         self.ok = ok;
+        self.fails = if ok { 0 } else { self.fails.saturating_add(1) };
         if ok {
             self.last_ok = Some(now);
             self.sig = sig;
@@ -155,6 +182,27 @@ mod tests {
         assert!(!g.due(2100, Some(5), P, false), "min interval after a failed try");
         assert!(g.due(2400, Some(5), P, false));
         assert_eq!(g.sig, Some(5));
+    }
+
+    #[test]
+    fn failures_back_off_until_activity_or_success() {
+        let mut g = Gate::default();
+        g.record(0, Some(1), false, None);
+        assert!(!g.due(59, Some(1), ALWAYS, false));
+        assert!(g.due(60, Some(1), ALWAYS, false), "first retry comes quickly");
+        g.record(60, Some(1), false, None);
+        assert!(!g.due(60 + 119, Some(1), ALWAYS, false));
+        assert!(g.due(60 + 120, Some(1), ALWAYS, false));
+        for _ in 0..20 {
+            g.record(1000, Some(1), false, None);
+        }
+        assert!(!g.due(1000 + RETRY_MAX - 1, Some(1), ALWAYS, false));
+        assert!(g.due(1000 + RETRY_MAX, Some(1), ALWAYS, false), "the wait is capped");
+        assert!(g.due(1001, Some(2), ALWAYS, false), "local activity ends the backoff");
+        assert!(g.due(1001, Some(1), ALWAYS, true), "so does refresh-now");
+        g.record(2000, Some(1), true, None);
+        g.record(2100, Some(1), false, None);
+        assert!(g.due(2160, Some(1), ALWAYS, false), "a success resets the backoff");
     }
 
     #[test]

@@ -10,10 +10,15 @@ const pop = document.getElementById('pop');
 const handle = document.getElementById('handle');
 
 let providers = [];
-let hoverId = null;   // provider whose popup is open
+let live = false;     // a snapshot event has arrived (newer than the initial get_snapshot)
+let hoverId = null;   // provider whose popup is wanted
 let hoverEl = null;
-let expanded = false;
-let curH = 0;
+let expanded = false; // the window is grown to hold the popup
+let winKey = '';      // popup-window size it was last grown to
+let syncing = null;   // the sync() pass in flight
+let dirty = false;    // hover or popup content changed since that pass measured them
+let listHtml = '';    // what #list and #pop currently show
+let popHtml = '';
 let baseKey = '';
 let collapseTimer = 0;
 let horiz = false;    // icons in a row, popup above/below instead of beside
@@ -69,18 +74,28 @@ function ring(r, w, full) {
   return s;
 }
 
-function renderList() {
+/** Outer ring: 5-hour limit, inner ring: weekly. A provider with only one of them gets one ring. */
+function rings(p) {
+  if (!p.limitsSupported) return ring(20.5, null, true);
+  const short = worst(p, '5h'), week = worst(p, 'weekly');
+  return !short !== !week ? ring(20.5, short || week) : ring(20.5, short) + ring(15, week);
+}
+
+function renderList(force) {
   if (!ready) return;
-  const shown = providers.filter((p) => p.installed);
-  list.innerHTML = shown.map((p) => {
-    const rings = p.limitsSupported
-      ? ring(20.5, worst(p, '5h')) + ring(15, worst(p, 'weekly'))
-      : ring(20.5, null, true);
+  const html = providers.filter((p) => p.installed).map((p) => {
     const err = p.error && !p.groups.length ? ' err' : '';
     const dot = p.updateAvailable ? '<i class="dot"></i>' : '';
-    return `<div class="prov${err}" data-id="${p.id}"><svg viewBox="0 0 46 46">${rings}</svg><img src="icons/${p.id}.png" alt="">${dot}</div>`;
+    return `<div class="prov${err}" data-id="${p.id}"><svg viewBox="0 0 46 46">${rings(p)}</svg><img src="icons/${p.id}.png" alt="">${dot}</div>`;
   }).join('');
-  if (hoverId) hoverEl = list.querySelector(`[data-id="${hoverId}"]`);
+  // Most snapshots and timer ticks change nothing you can see: leave the DOM alone then.
+  if (html === listHtml && !force) return;
+  listHtml = html;
+  list.innerHTML = html;
+  if (hoverId) {
+    hoverEl = list.querySelector(`[data-id="${hoverId}"]`);
+    if (!hoverEl) hidePop(); // the hovered provider is gone
+  }
 
   const w = Math.ceil(col.offsetWidth), h = Math.ceil(col.offsetHeight);
   const key = `${w}x${h}`;
@@ -122,85 +137,111 @@ function renderPop() {
   if (p.updating) h += `<button disabled>Updating…</button>`;
   else if (p.updateAvailable) h += `<button class="upd" data-act="update" data-id="${p.id}">Update to ${esc(p.latest)}</button>`;
   h += `<button class="ref" data-act="refresh" title="Refresh now">⟳</button></div>`;
+  if (h === popHtml) return;
+  popHtml = h;
   pop.innerHTML = h;
 }
 
 /** Positions the popup in a W×H window: beside the column, or above/below the row. */
-function placePop(W, H, ph) {
+function placePop(el, W, H, ph) {
   const cls = document.body.classList;
   if (horiz) {
     const colX = cls.contains('left') ? W - col.offsetWidth : 0;
-    const x = colX + hoverEl.offsetLeft - 4;
+    const x = colX + el.offsetLeft - 4;
     pop.style.left = `${Math.min(Math.max(0, x), W - POP_W)}px`;
     pop.style.top = cls.contains('up') ? '0px' : `${col.offsetHeight + GAP}px`;
   } else {
+    const colY = cls.contains('up') ? H - col.offsetHeight : 0;
     pop.style.left = '';
-    pop.style.top = `${Math.min(Math.max(0, hoverEl.offsetTop - 4), H - ph)}px`;
+    pop.style.top = `${Math.min(Math.max(0, colY + el.offsetTop - 4), H - ph)}px`;
   }
 }
 
-/** Sizes the window to fit the popup next to the hovered icon. */
-async function layoutPop() {
-  if (!hoverId || !hoverEl) return;
+/** Grows the window to fit the popup next to the hovered icon. */
+async function grow() {
+  const el = hoverEl;
   pop.style.visibility = 'hidden';
   pop.hidden = false;
   const ph = pop.offsetHeight, baseW = col.offsetWidth, baseH = col.offsetHeight;
   const W = horiz ? Math.max(baseW, POP_W) : baseW + GAP + POP_W;
   const H = horiz ? baseH + GAP + ph : Math.max(baseH, ph);
-  const cls = document.body.classList;
-  if (!expanded) {
-    expanded = true;
+  const key = `${W}x${H}`;
+  if (key !== winKey) {
     const [left, up] = await invoke('plan_expand', { w: W, h: H });
-    // While the window is still bar-sized these class changes are invisible.
+    if (dirty) return; // measured for a state that's gone; the next pass starts over
+    // The bar keeps its place on screen: it sticks to the side the window doesn't grow
+    // from. On the first growth the window is still bar-sized, so this can't be seen.
+    const cls = document.body.classList;
     cls.toggle('left', left);
-    cls.toggle('up', horiz && up);
-    placePop(W, H, ph);
-    await invoke('expand', { w: W, h: H, left, up: horiz && up });
-    curH = H;
+    cls.toggle('up', up);
+    placePop(el, W, H, ph);
+    expanded = true;
+    await invoke('expand', { w: W, h: H, left, up });
+    winKey = key;
   } else {
-    placePop(W, H, ph);
-    if (H !== curH) {
-      curH = H;
-      await invoke('expand', { w: W, h: H, left: cls.contains('left'), up: cls.contains('up') });
-    }
+    placePop(el, W, H, ph);
   }
-  if (hoverId) pop.style.visibility = '';
+  if (!dirty) pop.style.visibility = '';
 }
 
-function open(id, el) {
+async function shrink() {
+  if (!expanded) return;
+  await invoke('collapse');
+  expanded = false;
+  winKey = '';
+  document.body.classList.remove('left', 'up');
+}
+
+/**
+ * Brings the window in line with the hover state. Passes never overlap: a change that
+ * arrives while one is waiting for the backend is handled by another pass afterwards, so
+ * a stale measurement can't resize the window last. Resolves once everything has settled.
+ */
+function sync() {
+  dirty = true;
+  syncing ??= (async () => {
+    try {
+      while (dirty) {
+        dirty = false;
+        await (hoverId && hoverEl ? grow() : shrink());
+      }
+    } finally {
+      syncing = null;
+    }
+  })();
+  return syncing;
+}
+
+function showPop(id, el) {
   clearTimeout(collapseTimer);
-  if (id === hoverId && expanded) return;
+  if (id === hoverId) return;
   hoverId = id;
   hoverEl = el;
   renderPop();
-  layoutPop();
+  sync();
 }
 
-async function collapse() {
+function hidePop() {
   clearTimeout(collapseTimer);
-  if (!expanded) return;
-  pop.hidden = true;
   hoverId = hoverEl = null;
-  expanded = false;
-  curH = 0;
-  await invoke('collapse');
-  document.body.classList.remove('left', 'up');
+  pop.hidden = true;
+  return sync();
 }
 
 function setOrientation(h) {
   horiz = h;
   ready = true;
   document.body.classList.toggle('horiz', h);
-  renderList();
+  renderList(true);
 }
 
 list.addEventListener('mouseover', (e) => {
   const el = e.target.closest('.prov');
-  if (el) open(el.dataset.id, el);
+  if (el) showPop(el.dataset.id, el);
 });
 document.documentElement.addEventListener('mouseleave', () => {
   clearTimeout(collapseTimer);
-  collapseTimer = setTimeout(collapse, 220);
+  collapseTimer = setTimeout(hidePop, 220);
 });
 document.documentElement.addEventListener('mouseenter', () => clearTimeout(collapseTimer));
 
@@ -213,28 +254,29 @@ pop.addEventListener('click', (e) => {
 
 handle.addEventListener('mousedown', async (e) => {
   if (e.button !== 0) return;
-  if (expanded) await collapse();
+  await hidePop();
   invoke('start_drag');
 });
 
 document.addEventListener('contextmenu', (e) => e.preventDefault());
 
 listen('snapshot', (e) => {
+  live = true;
   providers = e.payload;
   renderList();
   if (hoverId) {
     renderPop();
-    layoutPop();
+    sync();
   }
 });
 
 listen('orientation', async (e) => {
-  if (expanded) await collapse();
+  await hidePop();
   setOrientation(e.payload);
 });
 
 Promise.all([invoke('get_horizontal'), invoke('get_snapshot')]).then(([h, ps]) => {
-  providers = ps;
+  if (!live) providers = ps;
   setOrientation(h);
 });
 
@@ -242,4 +284,4 @@ Promise.all([invoke('get_horizontal'), invoke('get_snapshot')]).then(([h, ps]) =
 setInterval(() => {
   renderList();
   if (hoverId) renderPop();
-}, 30000);
+}, 60000);

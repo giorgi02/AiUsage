@@ -7,7 +7,10 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 const H5: i64 = 5 * 3600;
-const WEEK: i64 = 7 * 86400;
+const DAY: i64 = 86400;
+const WEEK: i64 = 7 * DAY;
+
+const USER_AGENT: &str = concat!("aiusage-widget/", env!("CARGO_PKG_VERSION"));
 
 /// For agy's background calls only (never for `agy update`). Without it, agy spawns its
 /// own detached `--bg-updater`, which runs `agy --version` without a hidden console:
@@ -72,22 +75,17 @@ impl VersionInfo {
 }
 
 pub fn initial() -> Vec<Provider> {
-    [
-        ("claude", "Claude", true),
-        ("codex", "Codex", true),
-        ("grok", "Grok", false),
-        ("agy", "Antigravity", true),
-    ]
-    .iter()
-    .map(|&(id, name, limits)| Provider {
-        id: id.into(),
-        name: name.into(),
-        installed: find_bin(id).is_some(),
-        limits_supported: limits,
-        loading: true,
-        ..Default::default()
-    })
-    .collect()
+    [("claude", "Claude"), ("codex", "Codex"), ("grok", "Grok"), ("agy", "Antigravity")]
+        .iter()
+        .map(|&(id, name)| Provider {
+            id: id.into(),
+            name: name.into(),
+            installed: find_bin(id).is_some(),
+            limits_supported: has_limits(id),
+            loading: true,
+            ..Default::default()
+        })
+        .collect()
 }
 
 fn win(label: &str, kind: &str, left: f64, resets_at: Option<i64>, window_secs: i64) -> Win {
@@ -100,13 +98,25 @@ fn win(label: &str, kind: &str, left: f64, resets_at: Option<i64>, window_secs: 
     }
 }
 
-/// None = this provider has no usage-limit source.
-pub fn fetch_limits(id: &str) -> Option<Result<Limits, String>> {
+/// Whether a usage-limit source exists for this provider (see [`fetch_limits`]).
+pub fn has_limits(id: &str) -> bool {
+    matches!(id, "claude" | "codex" | "grok" | "agy")
+}
+
+pub fn fetch_limits(id: &str) -> Result<Limits, String> {
     match id {
-        "claude" => Some(claude()),
-        "codex" => Some(codex()),
-        "agy" => Some(agy()),
-        _ => None,
+        "claude" => claude(),
+        "codex" => codex(),
+        "grok" => grok(),
+        "agy" => agy(),
+        _ => Err(format!("{id} has no usage-limit source")),
+    }
+}
+
+fn bad_status(status: u16) -> String {
+    match status {
+        429 => "Usage API rate-limited; will retry.".into(),
+        s => format!("Usage API returned HTTP {s}"),
     }
 }
 
@@ -164,14 +174,13 @@ fn claude() -> Result<Limits, String> {
         &[
             ("Authorization", auth.as_str()),
             ("anthropic-beta", "oauth-2025-04-20"),
-            ("User-Agent", "aiusage-widget/0.1"),
+            ("User-Agent", USER_AGENT),
         ],
     )?;
     match status {
         200 => {}
         401 | 403 => return Err("Not authorized. Open Claude Code once to refresh sign-in.".into()),
-        429 => return Err("Usage API rate-limited; will retry.".into()),
-        s => return Err(format!("Usage API returned HTTP {s}")),
+        s => return Err(bad_status(s)),
     }
     let v: Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
     let wins = claude_limits(&v).unwrap_or_else(|| claude_legacy(&v));
@@ -251,24 +260,97 @@ fn window_label(mins: i64) -> String {
     }
 }
 
-fn codex_wins(l: &Value, extra: bool) -> Vec<Win> {
+/// Where one rate-limit window lives in each of Codex's two sources.
+struct CodexShape {
+    windows: [&'static str; 2],
+    used: &'static str,
+    /// Window length field and how many seconds one unit of it is.
+    length: (&'static str, i64),
+    reset: &'static str,
+}
+
+const CODEX_HTTP: CodexShape = CodexShape {
+    windows: ["primary_window", "secondary_window"],
+    used: "used_percent",
+    length: ("limit_window_seconds", 1),
+    reset: "reset_at",
+};
+
+const CODEX_RPC: CodexShape = CodexShape {
+    windows: ["primary", "secondary"],
+    used: "usedPercent",
+    length: ("windowDurationMins", 60),
+    reset: "resetsAt",
+};
+
+fn codex_wins(l: &Value, shape: &CodexShape, extra: bool) -> Vec<Win> {
     let mut out = Vec::new();
-    for (i, key) in ["primary", "secondary"].iter().enumerate() {
+    for (i, key) in shape.windows.iter().enumerate() {
         let w = &l[*key];
-        let Some(used) = w["usedPercent"].as_f64() else { continue };
-        let mins = w["windowDurationMins"].as_i64().unwrap_or(if i == 0 { 300 } else { 10080 });
-        let kind = match (mins, i) {
-            (300, _) | (_, 0) => "5h",
-            _ => "weekly",
+        let Some(used) = w[shape.used].as_f64() else { continue };
+        let secs = match w[shape.length.0].as_i64() {
+            Some(n) => n * shape.length.1,
+            None if i == 0 => H5,
+            None => WEEK,
         };
+        // Up to a day counts as the short ring, anything longer as the weekly one (a plan
+        // with a single weekly window reports it as "primary").
+        let kind = if secs <= DAY { "5h" } else { "weekly" };
         let kind = if extra { format!("{kind}-x") } else { kind.to_string() };
-        out.push(win(&window_label(mins), &kind, 100.0 - used, w["resetsAt"].as_i64(), mins * 60));
+        out.push(win(&window_label(secs / 60), &kind, 100.0 - used, w[shape.reset].as_i64(), secs));
     }
     out
 }
 
-/// Asks a short-lived `codex app-server` for live rate limits over JSON-RPC (stdio).
+fn codex_plan(v: &Value) -> Option<String> {
+    v.as_str().filter(|p| *p != "unknown").map(|p| capitalize(&p.replace('_', " ")))
+}
+
+/// One HTTPS GET with Codex's own sign-in is all it takes. The app-server (seconds of
+/// start-up, a 58 MB process) only steps in when that can't answer: it also renews an
+/// expired token, so the next read is cheap again.
 fn codex() -> Result<Limits, String> {
+    match codex_http()? {
+        Some(l) => Ok(l),
+        None => codex_app_server(),
+    }
+}
+
+/// The endpoint Codex itself reads its limits from. `Ok(None)`: not answerable this way
+/// (no ChatGPT sign-in, token rejected, unknown response shape). `Err`: the network failed,
+/// which the app-server couldn't work around either.
+fn codex_http() -> Result<Option<Limits>, String> {
+    let Ok(bytes) = std::fs::read(util::codex_home().join("auth.json")) else { return Ok(None) };
+    let Ok(auth) = serde_json::from_slice::<Value>(&bytes) else { return Ok(None) };
+    let tokens = &auth["tokens"];
+    let (Some(token), Some(account)) = (tokens["access_token"].as_str(), tokens["account_id"].as_str())
+    else {
+        return Ok(None);
+    };
+    let bearer = format!("Bearer {token}");
+    let (status, body) = http_get(
+        "https://chatgpt.com/backend-api/wham/usage",
+        &[("Authorization", bearer.as_str()), ("ChatGPT-Account-Id", account), ("User-Agent", USER_AGENT)],
+    )?;
+    if status != 200 {
+        return Ok(None);
+    }
+    let Ok(v) = serde_json::from_str::<Value>(&body) else { return Ok(None) };
+    // `rate_limit` is null on plans without windows, but always there.
+    let Some(main) = v.get("rate_limit") else { return Ok(None) };
+    let mut groups = vec![Group { name: None, windows: codex_wins(main, &CODEX_HTTP, false) }];
+    for l in v["additional_rate_limits"].as_array().into_iter().flatten() {
+        let w = codex_wins(&l["rate_limit"], &CODEX_HTTP, true);
+        if !w.is_empty() {
+            let name = l["limit_name"].as_str().or_else(|| l["metered_feature"].as_str());
+            groups.push(Group { name: name.map(String::from), windows: w });
+        }
+    }
+    Ok(Some(Limits { plan: codex_plan(&v["plan_type"]), groups }))
+}
+
+/// Asks a short-lived `codex app-server` for live rate limits over JSON-RPC (stdio).
+fn codex_app_server() -> Result<Limits, String> {
     let bin = find_bin("codex").ok_or("codex not found")?;
     let mut child = util::command(&bin)
         .arg("app-server")
@@ -320,24 +402,86 @@ fn codex() -> Result<Limits, String> {
 
     let main = &r["rateLimits"];
     let main_id = main["limitId"].as_str().unwrap_or("codex");
-    let mut groups = vec![Group { name: None, windows: codex_wins(main, false) }];
+    let mut groups = vec![Group { name: None, windows: codex_wins(main, &CODEX_RPC, false) }];
     if let Some(by_id) = r["rateLimitsByLimitId"].as_object() {
         for (k, l) in by_id {
             if k == main_id {
                 continue;
             }
-            let w = codex_wins(l, true);
+            let w = codex_wins(l, &CODEX_RPC, true);
             if !w.is_empty() {
                 let name = l["limitName"].as_str().unwrap_or(k).to_string();
                 groups.push(Group { name: Some(name), windows: w });
             }
         }
     }
-    let plan = main["planType"]
-        .as_str()
-        .filter(|p| *p != "unknown")
-        .map(|p| capitalize(&p.replace('_', " ")));
-    Ok(Limits { plan, groups })
+    Ok(Limits { plan: codex_plan(&main["planType"]), groups })
+}
+
+// ---------------------------------------------------------------- Grok
+
+/// Access token and its expiry (unix s) from Grok's own sign-in file.
+fn grok_auth() -> Result<(String, Option<i64>), String> {
+    let missing = "Grok sign-in not found. Run `grok login`.";
+    let bytes = std::fs::read(util::home().join(".grok").join("auth.json")).map_err(|_| missing)?;
+    let v: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    // One entry per sign-in issuer; the limits belong to a grok.com (OIDC) account, an API
+    // key has none.
+    let entry = v
+        .as_object()
+        .and_then(|o| o.values().find(|e| e["auth_mode"].as_str() == Some("oidc") && e["key"].is_string()))
+        .ok_or(missing)?;
+    let token = entry["key"].as_str().unwrap_or_default().to_string();
+    Ok((token, entry["expires_at"].as_str().and_then(parse_iso)))
+}
+
+/// The billing endpoint behind Grok's own `/usage` panel: one usage pool per period (weekly
+/// on SuperGrok), shared between Grok Build and grok.com. `grok usage --json` would be the
+/// documented way, but it needs Grok's background service, which Windows doesn't have yet.
+fn grok() -> Result<Limits, String> {
+    let expired = |exp: Option<i64>| exp.is_some_and(|e| e <= util::now() + 60);
+    let (mut token, mut exp) = grok_auth()?;
+    if expired(exp) {
+        // Tokens last a few hours and only the CLI may renew them: an authenticated call
+        // gives it the chance to.
+        if let Some(bin) = find_bin("grok") {
+            let _ = run(&bin, &["models"], Duration::from_secs(30));
+        }
+        (token, exp) = grok_auth()?;
+        if expired(exp) {
+            return Err("Sign-in expired. Open Grok once to refresh it.".into());
+        }
+    }
+    let bearer = format!("Bearer {token}");
+    let (status, body) = http_get(
+        "https://cli-chat-proxy.grok.com/v1/billing?format=credits",
+        &[("Authorization", bearer.as_str()), ("X-XAI-Token-Auth", "xai-grok-cli"), ("User-Agent", USER_AGENT)],
+    )?;
+    match status {
+        200 => {}
+        401 | 403 => return Err("Not authorized. Open Grok once to refresh sign-in.".into()),
+        s => return Err(bad_status(s)),
+    }
+    let v: Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+    let c = &v["config"];
+    let used = c["creditUsagePercent"].as_f64().ok_or("Unexpected Grok billing response")?;
+    let period = &c["currentPeriod"];
+    let start = period["start"].as_str().and_then(parse_iso);
+    let end = period["end"].as_str().and_then(parse_iso);
+    let secs = match (start, end) {
+        (Some(s), Some(e)) if e > s => e - s,
+        _ => WEEK,
+    };
+    let label = match period["type"].as_str() {
+        Some(t) if t.ends_with("MONTHLY") => "Monthly".to_string(),
+        _ => window_label(secs / 60),
+    };
+    // The pool is the long window whatever its period: it drives the weekly ring.
+    let kind = if secs <= DAY { "5h" } else { "weekly" };
+    Ok(Limits {
+        plan: None,
+        groups: vec![Group { name: None, windows: vec![win(&label, kind, 100.0 - used, end, secs)] }],
+    })
 }
 
 // ---------------------------------------------------------------- Antigravity
@@ -449,4 +593,47 @@ pub fn fetch_version(id: &str) -> VersionInfo {
 pub fn run_update(id: &str) -> Result<(), String> {
     let bin = find_bin(id).ok_or_else(|| format!("{id} not found"))?;
     run(&bin, &["update"], Duration::from_secs(600)).map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codex_windows_from_both_sources() {
+        let http = json!({
+            "primary_window": {"used_percent": 12, "limit_window_seconds": 18000, "reset_at": 1_796_428_739},
+            "secondary_window": {"used_percent": 1.5, "limit_window_seconds": 604_800, "reset_at": 1_796_931_893}
+        });
+        let w = codex_wins(&http, &CODEX_HTTP, false);
+        assert_eq!((w[0].kind.as_str(), w[0].label.as_str(), w[0].left, w[0].window_secs), ("5h", "5-hour", 88.0, H5));
+        assert_eq!((w[1].kind.as_str(), w[1].label.as_str(), w[1].left), ("weekly", "Weekly", 98.5));
+        assert_eq!(w[1].resets_at, Some(1_796_931_893));
+
+        let rpc = json!({"primary": {"usedPercent": 40, "windowDurationMins": 10080, "resetsAt": 5}, "secondary": null});
+        let w = codex_wins(&rpc, &CODEX_RPC, true);
+        assert_eq!(w.len(), 1);
+        assert_eq!((w[0].kind.as_str(), w[0].window_secs, w[0].left), ("weekly-x", WEEK, 60.0));
+        assert!(codex_wins(&Value::Null, &CODEX_HTTP, false).is_empty());
+    }
+
+    /// Calls the real sources with this machine's sign-ins and prints what comes back:
+    /// `cargo test --release live -- --ignored --nocapture`. Most of them are undocumented,
+    /// so this is the quick way to see whether one has changed shape.
+    #[test]
+    #[ignore]
+    fn live_limits() {
+        for p in initial().iter().filter(|p| p.installed) {
+            let t = Instant::now();
+            match fetch_limits(&p.id) {
+                Ok(l) => {
+                    println!("{} ({:?}) in {:.1?}", p.id, l.plan, t.elapsed());
+                    for w in l.groups.iter().flat_map(|g| g.windows.iter().map(move |w| (&g.name, w))) {
+                        println!("  {:?} {} [{}] {:.1}% left, resets {:?}", w.0, w.1.label, w.1.kind, w.1.left, w.1.resets_at);
+                    }
+                }
+                Err(e) => println!("{}: ERROR {e} in {:.1?}", p.id, t.elapsed()),
+            }
+        }
+    }
 }

@@ -36,6 +36,7 @@ html, body {
   align-items: center;
 }
 body.left #col { left: auto; right: 0; }
+body.up #col { top: auto; bottom: 0; }
 
 #handle {
   width: 100%;
@@ -52,7 +53,6 @@ body.left #col { left: auto; right: 0; }
 
 /* Horizontal layout: handle on the left, icons in a row, popup above or below. */
 body.horiz #col { flex-direction: row; width: auto; height: 46px; padding: 4px 4px 4px 1px; }
-body.horiz.up #col { top: auto; bottom: 0; }
 body.horiz #handle {
   width: 14px;
   height: 36px;

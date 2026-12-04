@@ -8,7 +8,7 @@ use providers::Provider;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
@@ -22,7 +22,7 @@ const IDLE_PAUSE_SECS: u64 = 10 * 60;
 /// How often to look for the user's return while paused (one cheap syscall).
 const IDLE_CHECK: Duration = Duration::from_secs(15);
 
-#[derive(Serialize, Deserialize, Default, Clone)]
+#[derive(Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct Config {
     x: Option<i32>,
@@ -55,24 +55,31 @@ struct Ui {
 
 struct Shared {
     providers: Mutex<Vec<Provider>>,
-    /// Wakes the worker to refresh limits and re-check versions now.
-    refresh_tx: mpsc::Sender<()>,
+    /// Wakes the worker. `true`: refresh everything now, ignoring activity gating, and
+    /// re-check versions. `false`: just run the next (gated) cycle now.
+    wake_tx: mpsc::Sender<bool>,
     ui: Mutex<Ui>,
     cfg: Mutex<Config>,
     cfg_path: PathBuf,
+    /// The widget was hidden from the tray: nobody sees the numbers, so nothing is fetched.
+    hidden: AtomicBool,
+    /// Bumped by every user move of the window.
     save_gen: AtomicU64,
+    /// A thread is waiting for the window to come to rest to save its position.
+    saving: AtomicBool,
 }
 
 impl Shared {
     fn refresh_now(&self) {
-        let _ = self.refresh_tx.send(());
+        let _ = self.wake_tx.send(true);
     }
     fn save_cfg(&self) {
-        let c = self.cfg.lock().unwrap().clone();
+        // The lock is held across the write so two saves can't interleave in the file.
+        let c = self.cfg.lock().unwrap();
         if let Some(d) = self.cfg_path.parent() {
             let _ = std::fs::create_dir_all(d);
         }
-        if let Ok(b) = serde_json::to_vec_pretty(&c) {
+        if let Ok(b) = serde_json::to_vec_pretty(&*c) {
             let _ = std::fs::write(&self.cfg_path, b);
         }
     }
@@ -104,7 +111,7 @@ fn with_provider(app: &AppHandle, id: &str, f: impl FnOnce(&mut Provider)) {
 
 // ---------------------------------------------------------------- background polling
 
-fn worker(app: AppHandle, rx: mpsc::Receiver<()>) {
+fn worker(app: AppHandle, rx: mpsc::Receiver<bool>) {
     let mut last_versions: Option<Instant> = None;
     let mut gates: HashMap<String, gate::Gate> = {
         let s = app.state::<Shared>();
@@ -114,13 +121,11 @@ fn worker(app: AppHandle, rx: mpsc::Receiver<()>) {
     // A "Refresh now" click (or the first cycle) bypasses activity gating.
     let mut force = true;
     loop {
-        let every = {
-            let s = app.state::<Shared>();
-            let secs = s.cfg.lock().unwrap().refresh_secs.unwrap_or(180).max(60);
-            Duration::from_secs(secs)
-        };
-        // Nobody is looking while idle/locked; poll again once input comes back.
-        let paused = !force && util::idle_secs() >= IDLE_PAUSE_SECS;
+        let s = app.state::<Shared>();
+        let every = Duration::from_secs(s.cfg.lock().unwrap().refresh_secs.unwrap_or(180).max(60));
+        // Nobody is looking while the widget is hidden or the user is idle/locked out.
+        let hidden = s.hidden.load(Ordering::Relaxed);
+        let paused = !force && (hidden || util::idle_secs() >= IDLE_PAUSE_SECS);
         if !paused {
             let versions = last_versions.is_none_or(|t| t.elapsed() >= VERSION_CHECK_EVERY);
             if versions {
@@ -130,12 +135,22 @@ fn worker(app: AppHandle, rx: mpsc::Receiver<()>) {
             force = false;
         }
 
-        match rx.recv_timeout(if paused { IDLE_CHECK } else { every }) {
-            Ok(()) => {
+        let woken = if paused && hidden {
+            // Showing the widget again (or "Refresh now") sends a wake-up: no need to poll.
+            rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+        } else {
+            rx.recv_timeout(if paused { IDLE_CHECK } else { every })
+        };
+        match woken {
+            Ok(mut refresh) => {
                 // Coalesce clicks that piled up while the cycle was running.
-                while rx.try_recv().is_ok() {}
-                last_versions = None;
-                force = true;
+                while let Ok(more) = rx.try_recv() {
+                    refresh |= more;
+                }
+                if refresh {
+                    last_versions = None;
+                    force = true;
+                }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -152,28 +167,27 @@ fn cycle(app: &AppHandle, versions: bool, force: bool, gates: &mut HashMap<Strin
     std::thread::scope(|scope| {
         for (id, gate) in gates.iter_mut() {
             let id = id.as_str();
+            let installed = util::find_bin(id).is_some();
+            let now = util::now();
+            let sig = gate::activity(id);
+            let fetch = installed && providers::has_limits(id) && gate.due(now, sig, gate::policy(id), force);
+            if !fetch && !(installed && versions) {
+                // Not installed, or nothing new since the last good fetch (keep showing
+                // it): settled right here, without a thread.
+                with_provider(app, id, |p| {
+                    p.installed = installed;
+                    p.loading = false;
+                });
+                continue;
+            }
+            // Everything else talks to the network or a CLI: one thread per provider, so a
+            // slow one doesn't hold up the others.
             scope.spawn(move || {
-                if util::find_bin(id).is_none() {
-                    with_provider(app, id, |p| {
-                        p.installed = false;
-                        p.loading = false;
-                    });
-                    return;
+                let limits = fetch.then(|| providers::fetch_limits(id));
+                if let Some(l) = &limits {
+                    let reset = l.as_ref().ok().and_then(|l| next_reset(&l.groups, now));
+                    gate.record(now, sig, l.is_ok(), reset);
                 }
-                let now = util::now();
-                let policy = gate::policy(id);
-                let sig = gate::activity(id);
-                let limits = if gate.due(now, sig, policy, force) {
-                    let l = providers::fetch_limits(id);
-                    match &l {
-                        Some(Ok(l)) => gate.record(now, sig, true, next_reset(&l.groups, now)),
-                        Some(Err(_)) => gate.record(now, sig, false, None),
-                        None => {}
-                    }
-                    l
-                } else {
-                    None // nothing new since the last good fetch; keep showing it
-                };
                 let now = util::now();
                 with_provider(app, id, |p| {
                     p.installed = true;
@@ -223,10 +237,18 @@ fn refresh(state: State<Shared>) {
 
 #[tauri::command]
 fn run_update(app: AppHandle, id: String) {
+    // A second click can arrive before the page has redrawn the button as "Updating…".
+    let mut started = false;
     with_provider(&app, &id, |p| {
-        p.updating = true;
-        p.update_error = None;
+        if !p.updating {
+            p.updating = true;
+            p.update_error = None;
+            started = true;
+        }
     });
+    if !started {
+        return;
+    }
     std::thread::spawn(move || {
         let result = providers::run_update(&id);
         let v = providers::fetch_version(&id);
@@ -348,6 +370,8 @@ fn set_base(window: WebviewWindow, state: State<Shared>, w: f64, h: f64) {
     }
     if first {
         let _ = window.show();
+        // Until the first hover the widget is only the icon bar: trim from the start.
+        set_memory_low(&window, true);
     }
 }
 
@@ -359,8 +383,8 @@ fn plan_expand(window: WebviewWindow, state: State<Shared>, w: f64, h: f64) -> (
     let (x, y) = state.ui.lock().unwrap().pos.unwrap_or((0, 0));
     match window.current_monitor().ok().flatten() {
         Some(m) => {
-            let left = x + px(w, sf) as i32 > m.position().x + m.size().width as i32;
             let wa = m.work_area();
+            let left = x + px(w, sf) as i32 > wa.position.x + wa.size.width as i32;
             let up = y + px(h, sf) as i32 > wa.position.y + wa.size.height as i32;
             (left, up)
         }
@@ -407,25 +431,40 @@ fn start_drag(window: WebviewWindow) {
 // ---------------------------------------------------------------- window position persistence
 
 fn on_moved(app: &AppHandle, x: i32, y: i32) {
-    let gen = {
-        let s = app.state::<Shared>();
+    let s = app.state::<Shared>();
+    {
         let mut ui = s.ui.lock().unwrap();
-        // Our own expand/collapse moves are not user moves.
-        if ui.expanded || !ui.shown {
+        // Only user moves count: not our own expand/collapse (a collapse lands back on
+        // `pos`), nor the (-32000, -32000) Windows reports for a minimized window.
+        if ui.expanded || !ui.shown || ui.pos == Some((x, y)) || x <= -32000 {
             return;
         }
         ui.pos = Some((x, y));
-        s.save_gen.fetch_add(1, Ordering::SeqCst) + 1
-    };
+    }
+    s.save_gen.fetch_add(1, Ordering::SeqCst);
+    // A drag fires this many times a second: one thread waits for the window to rest.
+    if s.saving.swap(true, Ordering::SeqCst) {
+        return;
+    }
     let app = app.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(800));
         let s = app.state::<Shared>();
-        if s.save_gen.load(Ordering::SeqCst) != gen {
-            return; // a newer move superseded this one
+        loop {
+            let gen = s.save_gen.load(Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(800));
+            if s.save_gen.load(Ordering::SeqCst) == gen {
+                break;
+            }
         }
+        // Cleared before `pos` is read, so a move from here on starts a new saver.
+        s.saving.store(false, Ordering::SeqCst);
+        let pos = s.ui.lock().unwrap().pos;
+        let Some((x, y)) = pos else { return };
         {
             let mut c = s.cfg.lock().unwrap();
+            if (c.x, c.y) == (Some(x), Some(y)) {
+                return;
+            }
             c.x = Some(x);
             c.y = Some(y);
         }
@@ -459,6 +498,12 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
                     let visible = w.is_visible().unwrap_or(true);
                     let _ = if visible { w.hide() } else { w.show() };
                     let _ = show.set_checked(!visible);
+                    // The worker rests while the widget is hidden and catches up when it's back.
+                    let s = app.state::<Shared>();
+                    s.hidden.store(visible, Ordering::Relaxed);
+                    if !visible {
+                        let _ = s.wake_tx.send(false);
+                    }
                 }
             }
             "on_top" => {
@@ -531,11 +576,13 @@ fn main() {
             let (tx, rx) = mpsc::channel();
             app.manage(Shared {
                 providers: Mutex::new(providers::initial()),
-                refresh_tx: tx,
+                wake_tx: tx,
                 ui: Mutex::new(Ui::default()),
                 cfg: Mutex::new(cfg),
                 cfg_path,
+                hidden: AtomicBool::new(false),
                 save_gen: AtomicU64::new(0),
+                saving: AtomicBool::new(false),
             });
             build_tray(app.handle())?;
             let handle = app.handle().clone();
