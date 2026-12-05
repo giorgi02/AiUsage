@@ -43,10 +43,19 @@ function ago(t) {
   return `${Math.floor(s / 3600)}h ago`;
 }
 
+/** A window whose reset time has passed since the last good fetch (asleep, offline, signed
+ *  out) has rolled over: it starts again from full instead of showing stale numbers. */
+function cur(w) {
+  return w.resetsAt && w.resetsAt <= now() ? { ...w, left: 100, resetsAt: null, rolled: true } : w;
+}
+
 /** Lowest remaining window of a kind across all groups (drives the rings). */
 function worst(p, kind) {
   let w = null;
-  for (const g of p.groups) for (const x of g.windows) if (x.kind === kind && (!w || x.left < w.left)) w = x;
+  for (const g of p.groups) for (const x0 of g.windows) {
+    const x = cur(x0);
+    if (x.kind === kind && (!w || x.left < w.left)) w = x;
+  }
   return w;
 }
 
@@ -119,9 +128,9 @@ function renderPop() {
   }
   for (const g of p.groups) {
     if (g.name) h += `<div class="gname">${esc(g.name)}</div>`;
-    for (const w of g.windows) {
-      const l = Math.round(w.left), f = pace(w);
-      const reset = w.resetsAt ? dur(Math.max(0, w.resetsAt - now())) : '';
+    for (const w0 of g.windows) {
+      const w = cur(w0), l = Math.round(w.left), f = pace(w);
+      const reset = w.rolled ? 'reset' : w.resetsAt ? dur(Math.max(0, w.resetsAt - now())) : '';
       const fill = l < 50 ? color(l) : '#e6e6e8';
       const tick = f != null ? `<s style="left:${(f * 100).toFixed(1)}%"></s>` : '';
       h += `<div class="row"><span class="lbl" title="${esc(w.label)}">${esc(w.label)}</span>`

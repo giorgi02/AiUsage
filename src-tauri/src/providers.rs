@@ -155,16 +155,11 @@ fn claude_plan(o: &Value) -> Option<String> {
 }
 
 fn claude() -> Result<Limits, String> {
-    let mut creds = claude_creds()?;
+    let creds = claude_creds()?;
+    // Only Claude Code renews its token (~8 h lifetime), when it's used; `claude auth status`
+    // doesn't. Its rewrite of the credentials file ends the failure backoff (gate.rs).
     if claude_expired(&creds) {
-        // Any authenticated CLI call lets Claude Code refresh its own token.
-        if let Some(bin) = find_bin("claude") {
-            let _ = run(&bin, &["auth", "status"], Duration::from_secs(30));
-        }
-        creds = claude_creds()?;
-        if claude_expired(&creds) {
-            return Err("Sign-in expired. Open Claude Code once to refresh it.".into());
-        }
+        return Err("Sign-in expired. Open Claude Code once to refresh it.".into());
     }
     let o = &creds["claudeAiOauth"];
     let token = o["accessToken"].as_str().ok_or("No Claude access token found")?;

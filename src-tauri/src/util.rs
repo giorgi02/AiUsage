@@ -139,17 +139,37 @@ pub fn run_env(bin: &Path, args: &[&str], envs: &[(&str, &str)], timeout: Durati
     }
 }
 
+/// Waits (s) before retrying a request that couldn't connect. After a wake from sleep or
+/// modern standby the first cycle runs at once, but Wi-Fi needs ~10–20 s to come back:
+/// riding that out beats showing "No such host is known" until the next cycle.
+const OFFLINE_RETRIES: [u64; 3] = [5, 10, 10];
+
 pub fn http_get(url: &str, headers: &[(&str, &str)]) -> Result<(u16, String), String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(20)))
         .http_status_as_error(false)
         .build()
         .into();
-    let mut req = agent.get(url);
-    for (k, v) in headers {
-        req = req.header(*k, *v);
-    }
-    let mut resp = req.call().map_err(|e| e.to_string())?;
+    let host = url.split('/').nth(2).unwrap_or(url);
+    let mut waits = OFFLINE_RETRIES.iter();
+    let mut resp = loop {
+        let mut req = agent.get(url);
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        match req.call() {
+            Ok(r) => break r,
+            // DNS failures arrive as `Io` ("No such host is known", os error 11001).
+            Err(ureq::Error::Io(_) | ureq::Error::HostNotFound | ureq::Error::ConnectionFailed) => {
+                match waits.next() {
+                    Some(&s) => std::thread::sleep(Duration::from_secs(s)),
+                    None => return Err(format!("No connection to {host}; will retry.")),
+                }
+            }
+            Err(ureq::Error::Timeout(_)) => return Err(format!("{host} didn't answer in time; will retry.")),
+            Err(e) => return Err(e.to_string()),
+        }
+    };
     let status = resp.status().as_u16();
     let body = resp.body_mut().read_to_string().map_err(|e| e.to_string())?;
     Ok((status, body))
