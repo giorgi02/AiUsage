@@ -458,9 +458,17 @@ fn grok() -> Result<Limits, String> {
         s => return Err(bad_status(s)),
     }
     let v: Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
-    let c = &v["config"];
-    let used = c["creditUsagePercent"].as_f64().ok_or("Unexpected Grok billing response")?;
+    grok_limits(&v["config"])
+}
+
+fn grok_limits(c: &Value) -> Result<Limits, String> {
     let period = &c["currentPeriod"];
+    // The response is protobuf JSON, which leaves out zero values: right after a reset
+    // (nothing used yet) `creditUsagePercent` is simply missing.
+    let used = match &c["creditUsagePercent"] {
+        Value::Null if period.is_object() => 0.0,
+        u => u.as_f64().ok_or("Unexpected Grok billing response")?,
+    };
     let start = period["start"].as_str().and_then(parse_iso);
     let end = period["end"].as_str().and_then(parse_iso);
     let secs = match (start, end) {
@@ -610,6 +618,17 @@ mod tests {
         assert_eq!(w.len(), 1);
         assert_eq!((w[0].kind.as_str(), w[0].window_secs, w[0].left), ("weekly-x", WEEK, 60.0));
         assert!(codex_wins(&Value::Null, &CODEX_HTTP, false).is_empty());
+    }
+
+    #[test]
+    fn grok_pool() {
+        let period = json!({"type": "USAGE_PERIOD_TYPE_WEEKLY", "start": "2026-12-07T15:50:08.202400+00:00", "end": "2026-12-14T15:50:08.202400+00:00"});
+        let w = &grok_limits(&json!({"currentPeriod": period, "creditUsagePercent": 37.5})).unwrap().groups[0].windows[0];
+        assert_eq!((w.kind.as_str(), w.left, w.window_secs), ("weekly", 62.5, WEEK));
+        // Right after a reset the zero usage is left out of the response.
+        let w = &grok_limits(&json!({"currentPeriod": period, "onDemandCap": {"val": 0}})).unwrap().groups[0].windows[0];
+        assert_eq!(w.left, 100.0);
+        assert!(grok_limits(&json!({})).is_err());
     }
 
     /// Calls the real sources with this machine's sign-ins and prints what comes back:
