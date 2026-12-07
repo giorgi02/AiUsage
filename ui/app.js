@@ -92,7 +92,9 @@ function rings(p) {
 
 function renderList(force) {
   if (!ready) return;
-  const html = providers.filter((p) => p.installed).map((p) => {
+  const shown = providers.filter((p) => p.enabled && p.installed);
+  // Nothing picked (or none of the picked CLIs found): a "+" that opens the agents window.
+  const html = !shown.length ? '<div class="prov add" title="Add agents">+</div>' : shown.map((p) => {
     const err = p.error && !p.groups.length ? ' err' : '';
     const dot = p.updateAvailable ? '<i class="dot"></i>' : '';
     return `<div class="prov${err}" data-id="${p.id}"><svg viewBox="0 0 46 46">${rings(p)}</svg><img src="icons/${p.id}.png" alt="">${dot}</div>`;
@@ -246,7 +248,10 @@ function setOrientation(h) {
 
 list.addEventListener('mouseover', (e) => {
   const el = e.target.closest('.prov');
-  if (el) showPop(el.dataset.id, el);
+  if (el && !el.classList.contains('add')) showPop(el.dataset.id, el);
+});
+list.addEventListener('click', (e) => {
+  if (e.target.closest('.add')) invoke('open_admin');
 });
 document.documentElement.addEventListener('mouseleave', () => {
   clearTimeout(collapseTimer);

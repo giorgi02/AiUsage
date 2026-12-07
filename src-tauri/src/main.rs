@@ -36,6 +36,10 @@ struct Config {
     /// Lay the icons out in a row instead of a column.
     #[serde(default)]
     horizontal: bool,
+    /// Agents shown on the widget, in order. `None` (never set in the admin window): the
+    /// installed ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agents: Option<Vec<String>>,
 }
 
 fn apply_on_top(window: &WebviewWindow, on_top: bool) {
@@ -164,18 +168,40 @@ fn next_reset(groups: &[providers::Group], now: i64) -> Option<i64> {
 }
 
 fn cycle(app: &AppHandle, versions: bool, force: bool, gates: &mut HashMap<String, gate::Gate>) {
+    let agents = app.state::<Shared>().cfg.lock().unwrap().agents.clone();
+    // Never configured: every installed agent is shown, as it gets installed.
+    let auto = agents.is_none();
     std::thread::scope(|scope| {
         for (id, gate) in gates.iter_mut() {
             let id = id.as_str();
             let installed = util::find_bin(id).is_some();
+            if agents.as_ref().is_some_and(|a| !a.iter().any(|x| x == id)) {
+                // Not on the widget: nothing is fetched. Its old numbers are dropped and
+                // its gate forgotten, so adding it back fetches it fresh at once.
+                *gate = gate::Gate::default();
+                with_provider(app, id, |p| {
+                    p.installed = installed;
+                    p.loading = true;
+                    p.plan = None;
+                    p.groups.clear();
+                    p.error = None;
+                    p.updated_at = None;
+                });
+                continue;
+            }
             let now = util::now();
             let sig = gate::activity(id);
+            // Just added (or the first cycle): its version is wanted too.
+            let versions = versions || gate.is_new();
             let fetch = installed && providers::has_limits(id) && gate.due(now, sig, gate::policy(id), force);
             if !fetch && !(installed && versions) {
                 // Not installed, or nothing new since the last good fetch (keep showing
                 // it): settled right here, without a thread.
                 with_provider(app, id, |p| {
                     p.installed = installed;
+                    if auto {
+                        p.enabled = installed;
+                    }
                     p.loading = false;
                 });
                 continue;
@@ -191,6 +217,9 @@ fn cycle(app: &AppHandle, versions: bool, force: bool, gates: &mut HashMap<Strin
                 let now = util::now();
                 with_provider(app, id, |p| {
                     p.installed = true;
+                    if auto {
+                        p.enabled = true;
+                    }
                     p.loading = false;
                     match limits {
                         Some(Ok(l)) => {
@@ -233,6 +262,54 @@ fn get_snapshot(state: State<Shared>) -> Vec<Provider> {
 #[tauri::command]
 fn refresh(state: State<Shared>) {
     state.refresh_now();
+}
+
+/// Sets the agents shown on the widget, in order, and returns the new provider list.
+#[tauri::command]
+fn set_agents(app: AppHandle, ids: Vec<String>) -> Vec<Provider> {
+    let ids = providers::sanitize_agents(&ids);
+    let s = app.state::<Shared>();
+    s.cfg.lock().unwrap().agents = Some(ids.clone());
+    s.save_cfg();
+    let list = {
+        let mut list = s.providers.lock().unwrap();
+        providers::apply_agents(&mut list, Some(&ids));
+        list.clone()
+    };
+    let _ = app.emit("snapshot", &list);
+    // A newly added agent is fetched now, a removed one is dropped by the cycle.
+    let _ = s.wake_tx.send(false);
+    list
+}
+
+/// Opens the agents window, or brings it to the front. It is built on demand and destroyed
+/// when closed, so it costs nothing the rest of the time.
+fn show_admin(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("admin") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+        return;
+    }
+    let mut b = tauri::WebviewWindowBuilder::new(app, "admin", tauri::WebviewUrl::App("admin.html".into()))
+        .title("AI Usage — Agents")
+        .inner_size(400.0, 520.0)
+        .resizable(false)
+        .maximizable(false)
+        .center()
+        .theme(Some(tauri::Theme::Dark))
+        .background_color(tauri::window::Color(15, 15, 17, 255));
+    // WebView2 windows sharing one profile must be started with the same browser arguments.
+    if let Some(args) = app.config().app.windows.first().and_then(|w| w.additional_browser_args.clone()) {
+        b = b.additional_browser_args(&args);
+    }
+    let _ = b.build();
+}
+
+/// Async: building a window from a synchronous command deadlocks on Windows.
+#[tauri::command]
+async fn open_admin(app: AppHandle) {
+    show_admin(&app);
 }
 
 #[tauri::command]
@@ -476,6 +553,7 @@ fn on_moved(app: &AppHandle, x: i32, y: i32) {
 
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let refresh = MenuItem::with_id(app, "refresh", "Refresh now", true, None::<&str>)?;
+    let manage = MenuItem::with_id(app, "manage", "Manage agents…", true, None::<&str>)?;
     let show = CheckMenuItem::with_id(app, "show", "Show widget", true, true, None::<&str>)?;
     let auto_on = app.autolaunch().is_enabled().unwrap_or(false);
     let on_top = app.state::<Shared>().cfg.lock().unwrap().on_top;
@@ -485,7 +563,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let auto = CheckMenuItem::with_id(app, "autostart", "Start with system", true, auto_on, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&refresh, &show, &top, &horiz, &auto, &sep, &quit])?;
+    let menu = Menu::with_items(app, &[&manage, &refresh, &show, &top, &horiz, &auto, &sep, &quit])?;
 
     let mut tray = TrayIconBuilder::with_id("tray")
         .tooltip("AI Usage")
@@ -493,6 +571,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         .show_menu_on_left_click(true)
         .on_menu_event(move |app, ev| match ev.id().as_ref() {
             "refresh" => app.state::<Shared>().refresh_now(),
+            "manage" => show_admin(app),
             "show" => {
                 if let Some(w) = app.get_webview_window("main") {
                     let visible = w.is_visible().unwrap_or(true);
@@ -549,11 +628,13 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
 
 fn main() {
     tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|_, _, _| {}))
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| show_admin(app)))
         .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, None))
         .invoke_handler(tauri::generate_handler![
             get_snapshot,
             refresh,
+            set_agents,
+            open_admin,
             run_update,
             set_base,
             plan_expand,
@@ -573,9 +654,11 @@ fn main() {
                     apply_on_top(&w, true);
                 }
             }
+            let mut list = providers::initial();
+            providers::apply_agents(&mut list, cfg.agents.as_deref());
             let (tx, rx) = mpsc::channel();
             app.manage(Shared {
-                providers: Mutex::new(providers::initial()),
+                providers: Mutex::new(list),
                 wake_tx: tx,
                 ui: Mutex::new(Ui::default()),
                 cfg: Mutex::new(cfg),
@@ -590,7 +673,8 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if let WindowEvent::Moved(p) = event {
+            // Only the widget's own position is remembered, not the agents window's.
+            if let (WindowEvent::Moved(p), "main") = (event, window.label()) {
                 on_moved(window.app_handle(), p.x, p.y);
             }
         })

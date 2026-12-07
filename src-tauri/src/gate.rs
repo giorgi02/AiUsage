@@ -116,6 +116,11 @@ impl Gate {
         sig != self.sig
     }
 
+    /// Never tried: a provider that was just added to the widget.
+    pub fn is_new(&self) -> bool {
+        self.last_try.is_none()
+    }
+
     pub fn record(&mut self, now: i64, sig: Option<u64>, ok: bool, next_reset: Option<i64>) {
         self.last_try = Some(now);
         self.tried_sig = sig;

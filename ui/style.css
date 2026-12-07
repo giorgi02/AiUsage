@@ -65,6 +65,17 @@ body.horiz #list { flex-direction: row; }
 .prov svg { position: absolute; inset: 0; width: 36px; height: 36px; }
 .prov img { position: absolute; left: 10.5px; top: 10.5px; width: 15px; height: 15px; }
 .prov.err img { opacity: 0.5; }
+.prov.add {
+  display: grid;
+  place-items: center;
+  border: 1.5px dashed rgba(255, 255, 255, 0.25);
+  border-radius: 50%;
+  color: var(--dim);
+  font-size: 20px;
+  line-height: 1;
+  cursor: pointer;
+}
+.prov.add:hover { color: var(--txt); border-color: rgba(255, 255, 255, 0.5); }
 .prov .dot {
   position: absolute;
   right: 0;

@@ -45,6 +45,8 @@ pub struct Provider {
     pub id: String,
     pub name: String,
     pub installed: bool,
+    /// Picked by the user for the widget (see [`apply_agents`]).
+    pub enabled: bool,
     pub limits_supported: bool,
     pub loading: bool,
     pub plan: Option<String>,
@@ -75,9 +77,11 @@ impl VersionInfo {
     }
 }
 
+/// Every supported harness, in the default order.
+const ALL: [(&str, &str); 4] = [("claude", "Claude"), ("codex", "Codex"), ("grok", "Grok"), ("agy", "Antigravity")];
+
 pub fn initial() -> Vec<Provider> {
-    [("claude", "Claude"), ("codex", "Codex"), ("grok", "Grok"), ("agy", "Antigravity")]
-        .iter()
+    ALL.iter()
         .map(|&(id, name)| Provider {
             id: id.into(),
             name: name.into(),
@@ -87,6 +91,33 @@ pub fn initial() -> Vec<Provider> {
             ..Default::default()
         })
         .collect()
+}
+
+/// The known ids of `ids`, each once, in the given order.
+pub fn sanitize_agents(ids: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for id in ids {
+        if ALL.iter().any(|&(k, _)| k == id) && !out.contains(id) {
+            out.push(id.clone());
+        }
+    }
+    out
+}
+
+/// Marks the agents the user picked for the widget and puts them first, in the chosen
+/// order; the rest follow in the default order. `None` (never configured): the installed ones.
+pub fn apply_agents(list: &mut [Provider], agents: Option<&[String]>) {
+    for p in list.iter_mut() {
+        p.enabled = match agents {
+            Some(a) => a.contains(&p.id),
+            None => p.installed,
+        };
+    }
+    list.sort_by_key(|p| {
+        let chosen = agents.and_then(|a| a.iter().position(|x| *x == p.id));
+        let default = ALL.iter().position(|&(k, _)| k == p.id);
+        (chosen.unwrap_or(usize::MAX), default.unwrap_or(usize::MAX))
+    });
 }
 
 fn win(label: &str, kind: &str, left: f64, resets_at: Option<i64>, window_secs: i64) -> Win {
@@ -764,6 +795,42 @@ pub fn run_update(id: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ids(list: &[Provider]) -> Vec<(&str, bool)> {
+        list.iter().map(|p| (p.id.as_str(), p.enabled)).collect()
+    }
+
+    #[test]
+    fn agents_order_and_selection() {
+        let fake = |installed: &[&str]| -> Vec<Provider> {
+            ALL.iter()
+                .map(|&(id, name)| Provider {
+                    id: id.into(),
+                    name: name.into(),
+                    installed: installed.contains(&id),
+                    ..Default::default()
+                })
+                .collect()
+        };
+        // Never configured: the installed ones, default order.
+        let mut l = fake(&["claude", "agy"]);
+        apply_agents(&mut l, None);
+        assert_eq!(ids(&l), [("claude", true), ("codex", false), ("grok", false), ("agy", true)]);
+        // Picked ones first in the chosen order, installed or not; the rest in default order.
+        let pick = vec!["grok".to_string(), "claude".to_string()];
+        apply_agents(&mut l, Some(&pick));
+        assert_eq!(ids(&l), [("grok", true), ("claude", true), ("codex", false), ("agy", false)]);
+        // Back to an empty pick: nothing shown, default order again.
+        apply_agents(&mut l, Some(&[]));
+        assert_eq!(ids(&l), [("claude", false), ("codex", false), ("grok", false), ("agy", false)]);
+    }
+
+    #[test]
+    fn agents_sanitized() {
+        let s = |v: &[&str]| sanitize_agents(&v.iter().map(|x| x.to_string()).collect::<Vec<_>>());
+        assert_eq!(s(&["agy", "bogus", "claude", "agy", ""]), ["agy", "claude"]);
+        assert!(s(&[]).is_empty());
+    }
 
     #[test]
     fn codex_windows_from_both_sources() {
