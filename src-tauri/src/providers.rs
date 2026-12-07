@@ -2,6 +2,7 @@ use crate::util::{self, capitalize, find_bin, http_get, parse_iso, run, run_env}
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -122,10 +123,21 @@ fn bad_status(status: u16) -> String {
 
 // ---------------------------------------------------------------- Claude Code
 
-fn claude_creds() -> Result<Value, String> {
-    let path = util::home().join(".claude").join(".credentials.json");
-    if let Ok(b) = std::fs::read(&path) {
-        return serde_json::from_slice(&b).map_err(|e| e.to_string());
+fn claude_dir() -> PathBuf {
+    util::home().join(".claude")
+}
+
+fn read_json(path: &Path) -> Result<Value, String> {
+    let b = std::fs::read(path).map_err(|e| e.to_string())?;
+    serde_json::from_slice(&b).map_err(|e| e.to_string())
+}
+
+/// The sign-in, and whether it came from the plaintext file (the only store the widget
+/// writes back to; the macOS Keychain is left to Claude Code).
+fn claude_creds() -> Result<(Value, bool), String> {
+    let path = claude_dir().join(".credentials.json");
+    if path.is_file() {
+        return read_json(&path).map(|v| (v, true));
     }
     #[cfg(target_os = "macos")]
     if let Ok(s) = run(
@@ -133,15 +145,161 @@ fn claude_creds() -> Result<Value, String> {
         &["find-generic-password", "-s", "Claude Code-credentials", "-w"],
         Duration::from_secs(10),
     ) {
-        return serde_json::from_str(s.trim()).map_err(|e| e.to_string());
+        return serde_json::from_str(s.trim()).map(|v| (v, false)).map_err(|e| e.to_string());
     }
     Err("Claude Code sign-in not found. Run `claude` and log in.".into())
 }
 
+fn now_ms() -> i64 {
+    util::now() * 1000
+}
+
 fn claude_expired(c: &Value) -> bool {
-    c["claudeAiOauth"]["expiresAt"]
-        .as_i64()
-        .is_some_and(|e| e <= util::now() * 1000 + 60_000)
+    c["claudeAiOauth"]["expiresAt"].as_i64().is_some_and(|e| e <= now_ms() + 60_000)
+}
+
+const CLAUDE_EXPIRED: &str = "Sign-in expired. Open Claude Code once to refresh it.";
+const CLAUDE_SIGNED_OUT: &str = "Claude sign-in ended. Run `claude` and log in again.";
+/// Claude Code's own OAuth client and token endpoint (`TOKEN_URL`, `CLIENT_ID` in its source).
+const CLAUDE_TOKEN_HOST: &str = "platform.claude.com";
+const CLAUDE_TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
+const CLAUDE_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
+
+/// Claude Code's refresh locks, taken the way it takes them (proper-lockfile: a directory
+/// whose creation is the lock, stale once its mtime is 60 s old): `~/.claude/.oauth_refresh.lock`
+/// and the legacy `<realpath of ~/.claude>.lock`. Released on drop.
+struct ClaudeLock(Vec<PathBuf>);
+
+impl ClaudeLock {
+    const STALE: Duration = Duration::from_secs(60);
+    /// Claude Code holds them for one token request (~1 s); waiting longer isn't worth it.
+    const WAIT: Duration = Duration::from_secs(10);
+
+    fn acquire(dir: &Path) -> Result<Self, String> {
+        let legacy = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let mut legacy = legacy.into_os_string();
+        legacy.push(".lock");
+        let mut held = ClaudeLock(Vec::new());
+        let start = Instant::now();
+        for p in [dir.join(".oauth_refresh.lock"), PathBuf::from(legacy)] {
+            loop {
+                match std::fs::create_dir(&p) {
+                    Ok(()) => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        let age = std::fs::metadata(&p).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+                        if age.is_some_and(|a| a > Self::STALE) {
+                            let _ = std::fs::remove_dir(&p);
+                            continue;
+                        }
+                        if start.elapsed() > Self::WAIT {
+                            return Err("Claude Code is renewing its sign-in; will retry.".into());
+                        }
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
+                    Err(e) => return Err(format!("Can't lock the Claude sign-in: {e}")),
+                }
+            }
+            held.0.push(p);
+        }
+        Ok(held)
+    }
+}
+
+impl Drop for ClaudeLock {
+    fn drop(&mut self) {
+        for p in self.0.iter().rev() {
+            let _ = std::fs::remove_dir(p);
+        }
+    }
+}
+
+/// Renews an expired sign-in the way Claude Code does. Only Claude Code renews it otherwise,
+/// and only while it's used, so after a night off (the token lasts ~8 h) the widget would
+/// wait for the next `claude` run. Refresh tokens rotate (a used one is dead), so this
+/// follows Claude Code's rules or it would sign Claude Code out:
+/// - hold its refresh locks, so a Claude Code refreshing at the same moment waits;
+/// - re-read the file under the lock: a new access token means someone already renewed it;
+/// - save only if the file still holds the refresh token that was sent (its CAS save).
+///
+/// A running Claude Code picks the new token up from the file (it re-reads on expiry).
+fn claude_refresh(path: &Path, stale_access: &str) -> Result<Value, String> {
+    // Before the lock: waiting for Wi-Fi after a wake must not keep it held.
+    util::wait_online(CLAUDE_TOKEN_HOST)?;
+    let _lock = ClaudeLock::acquire(path.parent().unwrap_or(path))?;
+    let creds = read_json(path)?;
+    let o = &creds["claudeAiOauth"];
+    if o["accessToken"].as_str().is_some_and(|t| t != stale_access) {
+        return Ok(creds);
+    }
+    let refresh = o["refreshToken"].as_str().filter(|t| !t.is_empty()).ok_or(CLAUDE_EXPIRED)?;
+    if o["refreshTokenExpiresAt"].as_i64().is_some_and(|e| e <= now_ms()) {
+        return Err(CLAUDE_SIGNED_OUT.into());
+    }
+    // A sign-in made for another client isn't the widget's to renew.
+    if o["clientId"].as_str().is_some_and(|c| c != CLAUDE_CLIENT_ID) {
+        return Err(CLAUDE_EXPIRED.into());
+    }
+    let mut req = json!({
+        "grant_type": "refresh_token",
+        "refresh_token": refresh,
+        "client_id": CLAUDE_CLIENT_ID,
+    });
+    let scopes: Vec<&str> = o["scopes"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    if !scopes.is_empty() {
+        req["scope"] = scopes.join(" ").into();
+    }
+    let (status, body) = util::http_post(CLAUDE_TOKEN_URL, &req.to_string(), &[("User-Agent", USER_AGENT)])?;
+    match status {
+        200 => {}
+        400 | 401 | 403 => return Err(CLAUDE_SIGNED_OUT.into()),
+        s => return Err(format!("Claude sign-in renewal returned HTTP {s}; will retry.")),
+    }
+    let resp: Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+    // CAS: the file may have changed since (a Claude Code that ignored the lock, a new login).
+    let mut fresh = read_json(path)?;
+    match fresh["claudeAiOauth"]["refreshToken"].as_str() {
+        Some(t) if t == refresh || t.is_empty() => {}
+        _ => return Ok(fresh),
+    }
+    claude_apply_refresh(&mut fresh["claudeAiOauth"], &resp, now_ms())?;
+    write_atomic(path, &serde_json::to_vec(&fresh).map_err(|e| e.to_string())?)?;
+    Ok(fresh)
+}
+
+/// Puts a token response into `claudeAiOauth`, as Claude Code saves it.
+fn claude_apply_refresh(o: &mut Value, resp: &Value, now_ms: i64) -> Result<(), String> {
+    let access = resp["access_token"].as_str().ok_or("Token response without access_token")?;
+    let expires_in = resp["expires_in"].as_i64().ok_or("Token response without expires_in")?;
+    o["accessToken"] = access.into();
+    o["expiresAt"] = (now_ms + expires_in * 1000).into();
+    if let Some(r) = resp["refresh_token"].as_str() {
+        o["refreshToken"] = r.into();
+    }
+    if let Some(s) = resp["refresh_token_expires_in"].as_i64() {
+        o["refreshTokenExpiresAt"] = (now_ms + s * 1000).into();
+    }
+    if let Some(s) = resp["scope"].as_str().filter(|s| !s.trim().is_empty()) {
+        o["scopes"] = s.split_whitespace().collect::<Vec<_>>().into();
+    }
+    Ok(())
+}
+
+/// Replaces `path` via a temp file + rename, so a reader never sees half a file. The new
+/// refresh token exists nowhere else, so a failed rename falls back to a plain write.
+fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".aiusage-tmp");
+    let tmp = PathBuf::from(tmp);
+    if std::fs::write(&tmp, data).is_ok() {
+        for _ in 0..5 {
+            if std::fs::rename(&tmp, path).is_ok() {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+    std::fs::write(path, data).map_err(|e| format!("Couldn't save the renewed Claude sign-in: {e}"))
 }
 
 fn claude_plan(o: &Value) -> Option<String> {
@@ -155,11 +313,16 @@ fn claude_plan(o: &Value) -> Option<String> {
 }
 
 fn claude() -> Result<Limits, String> {
-    let creds = claude_creds()?;
-    // Only Claude Code renews its token (~8 h lifetime), when it's used; `claude auth status`
-    // doesn't. Its rewrite of the credentials file ends the failure backoff (gate.rs).
+    let (mut creds, in_file) = claude_creds()?;
     if claude_expired(&creds) {
-        return Err("Sign-in expired. Open Claude Code once to refresh it.".into());
+        if !in_file {
+            return Err(CLAUDE_EXPIRED.into());
+        }
+        let stale = creds["claudeAiOauth"]["accessToken"].as_str().unwrap_or("").to_string();
+        creds = claude_refresh(&claude_dir().join(".credentials.json"), &stale)?;
+        if claude_expired(&creds) {
+            return Err(CLAUDE_EXPIRED.into());
+        }
     }
     let o = &creds["claudeAiOauth"];
     let token = o["accessToken"].as_str().ok_or("No Claude access token found")?;
@@ -629,6 +792,37 @@ mod tests {
         let w = &grok_limits(&json!({"currentPeriod": period, "onDemandCap": {"val": 0}})).unwrap().groups[0].windows[0];
         assert_eq!(w.left, 100.0);
         assert!(grok_limits(&json!({})).is_err());
+    }
+
+    #[test]
+    fn claude_refresh_saves_like_claude_code() {
+        let mut o = json!({"accessToken": "a1", "refreshToken": "r1", "expiresAt": 1, "scopes": ["user:inference"], "subscriptionType": "max"});
+        let resp = json!({"access_token": "a2", "refresh_token": "r2", "expires_in": 28_800, "refresh_token_expires_in": 100, "scope": "user:inference user:profile"});
+        claude_apply_refresh(&mut o, &resp, 1_000).unwrap();
+        assert_eq!(o["accessToken"], "a2");
+        assert_eq!(o["refreshToken"], "r2");
+        assert_eq!(o["expiresAt"], 1_000 + 28_800_000);
+        assert_eq!(o["refreshTokenExpiresAt"], 101_000);
+        assert_eq!(o["scopes"], json!(["user:inference", "user:profile"]));
+        assert_eq!(o["subscriptionType"], "max", "other fields are kept");
+        // No rotation: the old refresh token stays.
+        claude_apply_refresh(&mut o, &json!({"access_token": "a3", "expires_in": 10}), 0).unwrap();
+        assert_eq!((o["refreshToken"].as_str(), o["scopes"].as_array().map(Vec::len)), (Some("r2"), Some(2)));
+        assert!(claude_apply_refresh(&mut o, &json!({"expires_in": 10}), 0).is_err());
+    }
+
+    #[test]
+    fn claude_lock_is_exclusive_and_released() {
+        let dir = std::env::temp_dir().join(format!("aiusage-lock-{}", std::process::id())).join(".claude");
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock = dir.join(".oauth_refresh.lock");
+        let legacy = PathBuf::from(format!("{}.lock", std::fs::canonicalize(&dir).unwrap().display()));
+        {
+            let _held = ClaudeLock::acquire(&dir).unwrap();
+            assert!(lock.is_dir() && legacy.is_dir());
+        }
+        assert!(!lock.exists() && !legacy.exists(), "released on drop");
+        std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 
     /// Calls the real sources with this machine's sign-ins and prints what comes back:

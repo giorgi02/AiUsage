@@ -175,6 +175,48 @@ pub fn http_get(url: &str, headers: &[(&str, &str)]) -> Result<(u16, String), St
     Ok((status, body))
 }
 
+/// Waits (as [`http_get`] does after a wake) until `host` resolves, i.e. the network is back.
+/// For requests that must not be retried blindly ([`http_post`]).
+pub fn wait_online(host: &str) -> Result<(), String> {
+    use std::net::ToSocketAddrs;
+    let mut waits = OFFLINE_RETRIES.iter();
+    loop {
+        if (host, 443).to_socket_addrs().is_ok_and(|mut a| a.next().is_some()) {
+            return Ok(());
+        }
+        match waits.next() {
+            Some(&s) => std::thread::sleep(Duration::from_secs(s)),
+            None => return Err(format!("No connection to {host}; will retry.")),
+        }
+    }
+}
+
+/// POSTs a JSON body once: no retries, since a request that reached the server may have
+/// changed something there (see [`wait_online`]).
+pub fn http_post(url: &str, json: &str, headers: &[(&str, &str)]) -> Result<(u16, String), String> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(20)))
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let host = url.split('/').nth(2).unwrap_or(url);
+    let mut req = agent.post(url).header("Content-Type", "application/json");
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let mut resp = match req.send(json) {
+        Ok(r) => r,
+        Err(ureq::Error::HostNotFound | ureq::Error::ConnectionFailed) => {
+            return Err(format!("No connection to {host}; will retry."))
+        }
+        Err(ureq::Error::Timeout(_)) => return Err(format!("{host} didn't answer in time; will retry.")),
+        Err(e) => return Err(e.to_string()),
+    };
+    let status = resp.status().as_u16();
+    let body = resp.body_mut().read_to_string().map_err(|e| e.to_string())?;
+    Ok((status, body))
+}
+
 /// Newest file mtime (ms since epoch) among `paths`: a file counts itself, a directory is
 /// searched at most `depth` levels down.
 pub fn newest_mtime(paths: &[PathBuf], depth: u32) -> Option<u64> {
