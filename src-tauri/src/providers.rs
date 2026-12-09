@@ -55,6 +55,8 @@ pub struct Provider {
     pub updated_at: Option<i64>,
     pub version: Option<String>,
     pub latest: Option<String>,
+    /// The last check for a newer version failed (e.g. a release server changed).
+    pub version_error: Option<String>,
     pub update_available: bool,
     pub updating: bool,
     pub update_error: Option<String>,
@@ -69,9 +71,19 @@ pub struct Limits {
 pub struct VersionInfo {
     pub current: Option<String>,
     pub latest: Option<String>,
+    /// Why the newest version couldn't be found out (shown in the popup).
+    pub error: Option<String>,
 }
 
 impl VersionInfo {
+    fn new(current: Option<String>, latest: Result<String, String>) -> Self {
+        let (latest, error) = match latest {
+            Ok(l) => (Some(l), None),
+            Err(e) => (None, Some(e)),
+        };
+        VersionInfo { current, latest, error }
+    }
+
     pub fn update_available(&self) -> bool {
         matches!((&self.latest, &self.current), (Some(l), Some(c)) if util::is_newer(l, c))
     }
@@ -192,9 +204,16 @@ fn claude_expired(c: &Value) -> bool {
 const CLAUDE_EXPIRED: &str = "Sign-in expired. Open Claude Code once to refresh it.";
 const CLAUDE_SIGNED_OUT: &str = "Claude sign-in ended. Run `claude` and log in again.";
 /// Claude Code's own OAuth client and token endpoint (`TOKEN_URL`, `CLIENT_ID` in its source).
-const CLAUDE_TOKEN_HOST: &str = "platform.claude.com";
 const CLAUDE_TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
 const CLAUDE_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
+/// The usage endpoint behind Claude Code's `/usage` (undocumented).
+const CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
+
+/// `host` of `scheme://host[:port]/…`.
+fn url_host(url: &str) -> &str {
+    let authority = url.split('/').nth(2).unwrap_or(url);
+    authority.split(':').next().unwrap_or(authority)
+}
 
 /// Claude Code's refresh locks, taken the way it takes them (proper-lockfile: a directory
 /// whose creation is the lock, stale once its mtime is 60 s old): `~/.claude/.oauth_refresh.lock`
@@ -253,9 +272,9 @@ impl Drop for ClaudeLock {
 /// - save only if the file still holds the refresh token that was sent (its CAS save).
 ///
 /// A running Claude Code picks the new token up from the file (it re-reads on expiry).
-fn claude_refresh(path: &Path, stale_access: &str) -> Result<Value, String> {
+fn claude_refresh(path: &Path, stale_access: &str, token_url: &str) -> Result<Value, String> {
     // Before the lock: waiting for Wi-Fi after a wake must not keep it held.
-    util::wait_online(CLAUDE_TOKEN_HOST)?;
+    util::wait_online(url_host(token_url))?;
     let _lock = ClaudeLock::acquire(path.parent().unwrap_or(path))?;
     let creds = read_json(path)?;
     let o = &creds["claudeAiOauth"];
@@ -279,7 +298,7 @@ fn claude_refresh(path: &Path, stale_access: &str) -> Result<Value, String> {
     if !scopes.is_empty() {
         req["scope"] = scopes.join(" ").into();
     }
-    let (status, body) = util::http_post(CLAUDE_TOKEN_URL, &req.to_string(), &[("User-Agent", USER_AGENT)])?;
+    let (status, body) = util::http_post(token_url, &req.to_string(), &[("User-Agent", USER_AGENT)])?;
     match status {
         200 => {}
         400 | 401 | 403 => return Err(CLAUDE_SIGNED_OUT.into()),
@@ -350,16 +369,23 @@ fn claude() -> Result<Limits, String> {
             return Err(CLAUDE_EXPIRED.into());
         }
         let stale = creds["claudeAiOauth"]["accessToken"].as_str().unwrap_or("").to_string();
-        creds = claude_refresh(&claude_dir().join(".credentials.json"), &stale)?;
+        creds = claude_refresh(&claude_dir().join(".credentials.json"), &stale, CLAUDE_TOKEN_URL)?;
         if claude_expired(&creds) {
             return Err(CLAUDE_EXPIRED.into());
         }
     }
     let o = &creds["claudeAiOauth"];
     let token = o["accessToken"].as_str().ok_or("No Claude access token found")?;
+    Ok(Limits {
+        plan: claude_plan(o),
+        groups: vec![Group { name: None, windows: claude_usage(CLAUDE_USAGE_URL, token)? }],
+    })
+}
+
+fn claude_usage(url: &str, token: &str) -> Result<Vec<Win>, String> {
     let auth = format!("Bearer {token}");
     let (status, body) = http_get(
-        "https://api.anthropic.com/api/oauth/usage",
+        url,
         &[
             ("Authorization", auth.as_str()),
             ("anthropic-beta", "oauth-2025-04-20"),
@@ -372,11 +398,7 @@ fn claude() -> Result<Limits, String> {
         s => return Err(bad_status(s)),
     }
     let v: Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
-    let wins = claude_limits(&v).unwrap_or_else(|| claude_legacy(&v));
-    Ok(Limits {
-        plan: claude_plan(o),
-        groups: vec![Group { name: None, windows: wins }],
-    })
+    Ok(claude_limits(&v).unwrap_or_else(|| claude_legacy(&v)))
 }
 
 /// `limits[]`: session, weekly_all and per-model weekly_scoped entries (e.g. Fable).
@@ -509,7 +531,13 @@ fn codex() -> Result<Limits, String> {
 /// (no ChatGPT sign-in, token rejected, unknown response shape). `Err`: the network failed,
 /// which the app-server couldn't work around either.
 fn codex_http() -> Result<Option<Limits>, String> {
-    let Ok(bytes) = std::fs::read(util::codex_home().join("auth.json")) else { return Ok(None) };
+    codex_http_at(CODEX_USAGE_URL, &util::codex_home().join("auth.json"))
+}
+
+const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
+
+fn codex_http_at(url: &str, auth_path: &Path) -> Result<Option<Limits>, String> {
+    let Ok(bytes) = std::fs::read(auth_path) else { return Ok(None) };
     let Ok(auth) = serde_json::from_slice::<Value>(&bytes) else { return Ok(None) };
     let tokens = &auth["tokens"];
     let (Some(token), Some(account)) = (tokens["access_token"].as_str(), tokens["account_id"].as_str())
@@ -518,7 +546,7 @@ fn codex_http() -> Result<Option<Limits>, String> {
     };
     let bearer = format!("Bearer {token}");
     let (status, body) = http_get(
-        "https://chatgpt.com/backend-api/wham/usage",
+        url,
         &[("Authorization", bearer.as_str()), ("ChatGPT-Account-Id", account), ("User-Agent", USER_AGENT)],
     )?;
     if status != 200 {
@@ -561,11 +589,19 @@ fn codex_app_server() -> Result<Limits, String> {
         let _ = writeln!(stdin, "{v}");
         let _ = stdin.flush();
     };
+    let result = codex_rpc(&mut send, &rx, Duration::from_secs(45));
+    let _ = child.kill();
+    let _ = child.wait();
+    Ok(codex_rpc_limits(&result?))
+}
+
+/// The app-server conversation: `initialize`; on its answer `initialized` and
+/// `account/rateLimits/read`; the answer to that is the result. Other lines are skipped.
+fn codex_rpc(send: &mut impl FnMut(Value), rx: &mpsc::Receiver<String>, timeout: Duration) -> Result<Value, String> {
     send(json!({"id": 1, "method": "initialize",
                 "params": {"clientInfo": {"name": "aiusage", "version": env!("CARGO_PKG_VERSION")}}}));
-
-    let deadline = Instant::now() + Duration::from_secs(45);
-    let result = loop {
+    let deadline = Instant::now() + timeout;
+    loop {
         let wait = deadline.saturating_duration_since(Instant::now());
         let Ok(line) = rx.recv_timeout(wait) else {
             break Err("codex app-server did not answer".to_string());
@@ -584,11 +620,10 @@ fn codex_app_server() -> Result<Limits, String> {
             }
             _ => {}
         }
-    };
-    let _ = child.kill();
-    let _ = child.wait();
-    let r = result?;
+    }
+}
 
+fn codex_rpc_limits(r: &Value) -> Limits {
     let main = &r["rateLimits"];
     let main_id = main["limitId"].as_str().unwrap_or("codex");
     let mut groups = vec![Group { name: None, windows: codex_wins(main, &CODEX_RPC, false) }];
@@ -604,7 +639,7 @@ fn codex_app_server() -> Result<Limits, String> {
             }
         }
     }
-    Ok(Limits { plan: codex_plan(&main["planType"]), groups })
+    Limits { plan: codex_plan(&main["planType"]), groups }
 }
 
 // ---------------------------------------------------------------- Grok
@@ -641,9 +676,15 @@ fn grok() -> Result<Limits, String> {
             return Err("Sign-in expired. Open Grok once to refresh it.".into());
         }
     }
+    grok_billing(GROK_BILLING_URL, &token)
+}
+
+const GROK_BILLING_URL: &str = "https://cli-chat-proxy.grok.com/v1/billing?format=credits";
+
+fn grok_billing(url: &str, token: &str) -> Result<Limits, String> {
     let bearer = format!("Bearer {token}");
     let (status, body) = http_get(
-        "https://cli-chat-proxy.grok.com/v1/billing?format=credits",
+        url,
         &[("Authorization", bearer.as_str()), ("X-XAI-Token-Auth", "xai-grok-cli"), ("User-Agent", USER_AGENT)],
     )?;
     match status {
@@ -686,6 +727,11 @@ fn grok_limits(c: &Value) -> Result<Limits, String> {
 fn agy() -> Result<Limits, String> {
     let bin = find_bin("agy").ok_or("agy not found")?;
     let out = run_env(&bin, &["usage", "--json"], AGY_QUIET, Duration::from_secs(45))?;
+    agy_limits(&out)
+}
+
+/// `agy usage --json`.
+fn agy_limits(out: &str) -> Result<Limits, String> {
     let v: Value =
         serde_json::from_str(out.trim()).map_err(|_| "Unexpected `agy usage` output".to_string())?;
     if let Some(s) = v["status"].as_str() {
@@ -739,14 +785,71 @@ fn local_version(bin: &std::path::Path, envs: &[(&str, &str)]) -> Option<String>
         .and_then(|s| util::extract_version(&s))
 }
 
-fn npm_dist_tag(pkg: &str, tag: &str) -> Option<String> {
-    let url = format!("https://registry.npmjs.org/-/package/{}/dist-tags", pkg.replace('/', "%2f"));
-    let (status, body) = http_get(&url, &[]).ok()?;
+const NPM_REGISTRY: &str = "https://registry.npmjs.org";
+
+fn npm_dist_tag(pkg: &str, tag: &str) -> Result<String, String> {
+    npm_dist_tag_at(NPM_REGISTRY, pkg, tag)
+}
+
+fn npm_dist_tag_at(base: &str, pkg: &str, tag: &str) -> Result<String, String> {
+    let url = format!("{base}/-/package/{}/dist-tags", pkg.replace('/', "%2f"));
+    let (status, body) = http_get(&url, &[])?;
     if status != 200 {
-        return None;
+        return Err(format!("npm registry returned HTTP {status}"));
     }
-    let v: Value = serde_json::from_str(&body).ok()?;
-    v[tag].as_str().map(String::from)
+    let v: Value = serde_json::from_str(&body).map_err(|_| "Unexpected npm registry response".to_string())?;
+    v[tag].as_str().map(String::from).ok_or_else(|| format!("npm has no \"{tag}\" version of {pkg}"))
+}
+
+/// The release server agy's own auto-updater asks (`updater.checkManifest` in agy.exe;
+/// undocumented). agy has no command that only checks for an update: `agy update` installs
+/// right away, and its `--bg-updater` is switched off for the widget (see [`AGY_QUIET`]).
+/// `live_agy_release_server` checks that agy.exe still uses it.
+const AGY_UPDATE_BASE: &str = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app";
+
+/// agy builds the manifest URL as `"%s/manifests/%s_%s%s.json"`: base, Go's GOOS and GOARCH,
+/// and a suffix that is empty for the stable channel.
+fn agy_manifest_url(base: &str, os: &str, arch: &str) -> Option<String> {
+    let goos = match os {
+        "macos" => "darwin",
+        "windows" | "linux" => os,
+        _ => return None,
+    };
+    let goarch = match arch {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        _ => return None,
+    };
+    Some(format!("{base}/manifests/{goos}_{goarch}.json"))
+}
+
+/// The version in a release manifest: `{"version": "1.5.27", "url": …, "sha512": …}`.
+fn agy_manifest_version(status: u16, body: &str) -> Result<String, String> {
+    if status != 200 {
+        return Err(format!("agy release server returned HTTP {status}"));
+    }
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| v["version"].as_str().and_then(util::extract_version))
+        .ok_or_else(|| "Unexpected agy release manifest".to_string())
+}
+
+/// Newest stable agy, from the server agy's own updater reads.
+fn agy_latest() -> Result<String, String> {
+    agy_latest_at(AGY_UPDATE_BASE, std::env::consts::OS, std::env::consts::ARCH)
+}
+
+fn agy_latest_at(base: &str, os: &str, arch: &str) -> Result<String, String> {
+    let url = agy_manifest_url(base, os, arch).ok_or("No agy release manifest for this platform")?;
+    let (status, body) = http_get(&url, &[("User-Agent", USER_AGENT)])?;
+    agy_manifest_version(status, &body)
+}
+
+/// `grok update --check --json`: `{"currentVersion": …, "latestVersion": …}`.
+fn grok_version_check(out: &str) -> Result<(Option<String>, String), String> {
+    let v: Value = serde_json::from_str(out.trim()).map_err(|_| "Unexpected `grok update --check` output".to_string())?;
+    let latest = v["latestVersion"].as_str().ok_or("`grok update --check` gave no latest version")?;
+    Ok((v["currentVersion"].as_str().map(String::from), latest.to_string()))
 }
 
 /// Claude Code's own update channel ("latest" or "stable").
@@ -761,29 +864,23 @@ fn claude_channel() -> String {
 pub fn fetch_version(id: &str) -> VersionInfo {
     let Some(bin) = find_bin(id) else { return VersionInfo::default() };
     match id {
-        "claude" => VersionInfo {
-            current: local_version(&bin, &[]),
-            latest: npm_dist_tag("@anthropic-ai/claude-code", &claude_channel()),
-        },
-        "codex" => VersionInfo {
-            current: local_version(&bin, &[]),
-            latest: npm_dist_tag("@openai/codex", "latest"),
-        },
+        "claude" => VersionInfo::new(
+            local_version(&bin, &[]),
+            npm_dist_tag("@anthropic-ai/claude-code", &claude_channel()),
+        ),
+        "codex" => VersionInfo::new(local_version(&bin, &[]), npm_dist_tag("@openai/codex", "latest")),
         "grok" => {
             let check = run(&bin, &["update", "--check", "--json"], Duration::from_secs(60))
-                .ok()
-                .and_then(|o| serde_json::from_str::<Value>(o.trim()).ok());
+                .map_err(|e| format!("`grok update --check` failed: {e}"))
+                .and_then(|o| grok_version_check(&o));
             match check {
-                Some(v) => VersionInfo {
-                    current: v["currentVersion"].as_str().map(String::from),
-                    latest: v["latestVersion"].as_str().map(String::from),
-                },
-                None => VersionInfo { current: local_version(&bin, &[]), latest: None },
+                Ok((Some(current), latest)) => VersionInfo::new(Some(current), Ok(latest)),
+                Ok((None, latest)) => VersionInfo::new(local_version(&bin, &[]), Ok(latest)),
+                Err(e) => VersionInfo::new(local_version(&bin, &[]), Err(e)),
             }
         }
-        // agy has no update-check command; only show the installed version.
-        "agy" => VersionInfo { current: local_version(&bin, AGY_QUIET), latest: None },
-        _ => VersionInfo { current: local_version(&bin, &[]), latest: None },
+        "agy" => VersionInfo::new(local_version(&bin, AGY_QUIET), agy_latest()),
+        _ => VersionInfo { current: local_version(&bin, &[]), ..Default::default() },
     }
 }
 
@@ -892,12 +989,499 @@ mod tests {
         std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 
-    /// Calls the real sources with this machine's sign-ins and prints what comes back:
-    /// `cargo test --release live -- --ignored --nocapture`. Most of them are undocumented,
-    /// so this is the quick way to see whether one has changed shape.
+    #[test]
+    fn agy_manifest_url_per_platform() {
+        let url = |os, arch| agy_manifest_url("https://srv", os, arch).map(|u| u.trim_start_matches("https://srv").to_string());
+        assert_eq!(url("windows", "x86_64").as_deref(), Some("/manifests/windows_amd64.json"));
+        assert_eq!(url("windows", "aarch64").as_deref(), Some("/manifests/windows_arm64.json"));
+        assert_eq!(url("macos", "aarch64").as_deref(), Some("/manifests/darwin_arm64.json"));
+        assert_eq!(url("linux", "x86_64").as_deref(), Some("/manifests/linux_amd64.json"));
+        assert_eq!(url("freebsd", "x86_64"), None);
+        assert_eq!(url("windows", "x86"), None);
+    }
+
+    #[test]
+    fn agy_manifest_parsed_or_explained() {
+        let ok = r#"{"version": "1.5.27", "url": "https://storage.googleapis.com/x.exe", "sha512": "de9b"}"#;
+        assert_eq!(agy_manifest_version(200, ok), Ok("1.5.27".to_string()));
+        assert_eq!(agy_manifest_version(200, r#"{"version": "v2.0.1"}"#), Ok("2.0.1".to_string()));
+        // A moved server, a changed shape or an HTML error page: an error for the popup,
+        // never a bogus version.
+        assert_eq!(agy_manifest_version(404, "<!doctype html>"), Err("agy release server returned HTTP 404".into()));
+        for body in ["<!doctype html><title>404</title>", r#"{"latest": "1.5.27"}"#, r#"{"version": "stable"}"#, r#"{"version": 2}"#, ""] {
+            assert_eq!(agy_manifest_version(200, body), Err("Unexpected agy release manifest".into()), "{body}");
+        }
+    }
+
+    #[test]
+    fn grok_version_check_parsed_or_explained() {
+        let out = "{\"currentVersion\": \"0.2.1\", \"latestVersion\": \"0.3.0\"}\n";
+        assert_eq!(grok_version_check(out), Ok((Some("0.2.1".into()), "0.3.0".into())));
+        assert!(grok_version_check(r#"{"currentVersion": "0.2.1"}"#).is_err());
+        assert!(grok_version_check("can't check for updates").is_err());
+    }
+
+    #[test]
+    fn version_error_kept_apart_from_versions() {
+        let v = VersionInfo::new(Some("1.5.26".into()), Ok("1.5.27".into()));
+        assert!(v.update_available() && v.error.is_none());
+        let v = VersionInfo::new(Some("1.5.27".into()), Ok("1.5.27".into()));
+        assert!(!v.update_available());
+        let v = VersionInfo::new(Some("1.5.27".into()), Err("agy release server returned HTTP 404".into()));
+        assert!(!v.update_available() && v.latest.is_none());
+        assert_eq!(v.error.as_deref(), Some("agy release server returned HTTP 404"));
+    }
+
+    /// A one-shot HTTP server on localhost: answers one request with `status` and `body`,
+    /// and its thread returns the request it got (head and body).
+    fn serve_once(status: &'static str, body: &'static str) -> (String, std::thread::JoinHandle<String>) {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut read = |req: &mut Vec<u8>| {
+                let n = conn.read(&mut buf).unwrap();
+                req.extend_from_slice(&buf[..n]);
+                n
+            };
+            let head_end = loop {
+                if let Some(i) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break i + 4;
+                }
+                if read(&mut req) == 0 {
+                    break req.len();
+                }
+            };
+            let head = String::from_utf8_lossy(&req[..head_end]).to_lowercase();
+            let len: usize = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0);
+            while req.len() < head_end + len && read(&mut req) > 0 {}
+            let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            conn.write_all(head.as_bytes()).unwrap();
+            conn.write_all(body.as_bytes()).unwrap();
+            String::from_utf8_lossy(&req).into_owned()
+        });
+        (base, server)
+    }
+
+    /// The request's header `name` (case-insensitive), if any.
+    fn header<'a>(req: &'a str, name: &str) -> Option<&'a str> {
+        req.lines().find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case(name).then(|| v.trim())
+        })
+    }
+
+    /// The request's body.
+    fn body(req: &str) -> &str {
+        req.split_once("\r\n\r\n").map_or("", |(_, b)| b)
+    }
+
+    /// A scratch directory, removed on drop.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let d = std::env::temp_dir().join(format!("aiusage-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            TempDir(d)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn kinds(ws: &[Win]) -> Vec<(&str, f64)> {
+        ws.iter().map(|w| (w.kind.as_str(), w.left)).collect()
+    }
+
+    // ------------------------------------------------ Claude: GET /api/oauth/usage
+
+    #[test]
+    fn claude_usage_endpoint() {
+        let resp = r#"{"limits": [
+            {"kind": "session", "percent": 30, "resets_at": "2026-12-09T20:00:00Z"},
+            {"kind": "weekly_scoped", "group": "weekly", "percent": 40, "scope": {"model": {"display_name": "Fable"}}},
+            {"kind": "weekly_all", "percent_precise": 12.5}
+        ]}"#;
+        let (base, server) = serve_once("200 OK", resp);
+        let w = claude_usage(&format!("{base}/api/oauth/usage"), "tok").unwrap();
+        let req = server.join().unwrap();
+        assert!(req.starts_with("GET /api/oauth/usage HTTP/1.1\r\n"), "{req}");
+        assert_eq!(header(&req, "authorization"), Some("Bearer tok"));
+        assert_eq!(header(&req, "anthropic-beta"), Some("oauth-2025-04-20"));
+        assert_eq!(kinds(&w), [("5h", 70.0), ("weekly", 87.5), ("weekly-x", 60.0)]);
+        assert_eq!(w[2].label, "Fable weekly");
+        assert_eq!(w[0].resets_at, parse_iso("2026-12-09T20:00:00Z"));
+    }
+
+    #[test]
+    fn claude_usage_endpoint_legacy_shape_and_errors() {
+        let legacy = r#"{"five_hour": {"utilization": 10}, "seven_day": {"utilization": 20}, "seven_day_opus": {"utilization": 5}}"#;
+        let (base, server) = serve_once("200 OK", legacy);
+        let w = claude_usage(&base, "tok").unwrap();
+        server.join().unwrap();
+        assert_eq!(kinds(&w), [("5h", 90.0), ("weekly", 80.0), ("weekly-x", 95.0)]);
+
+        for (status, want) in [
+            ("401 Unauthorized", "Not authorized. Open Claude Code once to refresh sign-in."),
+            ("429 Too Many Requests", "Usage API rate-limited; will retry."),
+            ("500 Internal Server Error", "Usage API returned HTTP 500"),
+        ] {
+            let (base, server) = serve_once(status, "{}");
+            let r = claude_usage(&base, "tok");
+            server.join().unwrap();
+            assert_eq!(r.err().as_deref(), Some(want), "{status}");
+        }
+    }
+
+    // ------------------------------------------------ Claude: POST /v1/oauth/token
+
+    fn claude_creds_file(dir: &Path, access: &str, refresh: &str) -> PathBuf {
+        let path = dir.join(".credentials.json");
+        let creds = json!({"claudeAiOauth": {
+            "accessToken": access, "refreshToken": refresh, "expiresAt": 1,
+            "scopes": ["user:inference", "user:profile"], "subscriptionType": "max"
+        }});
+        std::fs::write(&path, creds.to_string()).unwrap();
+        path
+    }
+
+    #[test]
+    fn claude_token_endpoint_renews_and_saves() {
+        let dir = TempDir::new("claude-refresh");
+        let path = claude_creds_file(&dir.0, "old", "r1");
+        let (base, server) = serve_once("200 OK", r#"{"access_token": "new", "refresh_token": "r2", "expires_in": 28800}"#);
+        let fresh = claude_refresh(&path, "old", &format!("{base}/v1/oauth/token")).unwrap();
+        let req = server.join().unwrap();
+
+        assert!(req.starts_with("POST /v1/oauth/token HTTP/1.1\r\n"), "{req}");
+        assert_eq!(header(&req, "content-type"), Some("application/json"));
+        let sent: Value = serde_json::from_str(body(&req)).unwrap();
+        assert_eq!(sent["grant_type"], "refresh_token");
+        assert_eq!(sent["refresh_token"], "r1");
+        assert_eq!(sent["client_id"], CLAUDE_CLIENT_ID);
+        assert_eq!(sent["scope"], "user:inference user:profile");
+
+        let saved = read_json(&path).unwrap();
+        assert_eq!(saved, fresh);
+        assert_eq!(saved["claudeAiOauth"]["accessToken"], "new");
+        assert_eq!(saved["claudeAiOauth"]["refreshToken"], "r2");
+        assert_eq!(saved["claudeAiOauth"]["subscriptionType"], "max");
+        assert!(!dir.0.join(".oauth_refresh.lock").exists(), "lock released");
+    }
+
+    #[test]
+    fn claude_token_endpoint_rules() {
+        let dir = TempDir::new("claude-refresh-rules");
+        // Renewed by someone else in the meantime: no request (nothing listens on port 9).
+        let path = claude_creds_file(&dir.0, "renewed", "r1");
+        let got = claude_refresh(&path, "old", "http://127.0.0.1:9/v1/oauth/token").unwrap();
+        assert_eq!(got["claudeAiOauth"]["accessToken"], "renewed");
+
+        // Refused refresh token: signed out, and the file is left alone.
+        let path = claude_creds_file(&dir.0, "old", "r1");
+        let before = std::fs::read(&path).unwrap();
+        let (base, server) = serve_once("400 Bad Request", r#"{"error": "invalid_grant"}"#);
+        let r = claude_refresh(&path, "old", &base);
+        server.join().unwrap();
+        assert_eq!(r.err().as_deref(), Some(CLAUDE_SIGNED_OUT));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        // Server trouble: retried later, file left alone.
+        let (base, server) = serve_once("503 Service Unavailable", "");
+        let r = claude_refresh(&path, "old", &base);
+        server.join().unwrap();
+        assert!(r.unwrap_err().contains("HTTP 503"));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    // ------------------------------------------------ Codex: GET /backend-api/wham/usage
+
+    #[test]
+    fn codex_usage_endpoint() {
+        let dir = TempDir::new("codex-http");
+        let auth = dir.0.join("auth.json");
+        std::fs::write(&auth, r#"{"tokens": {"access_token": "tok", "account_id": "acc"}}"#).unwrap();
+        let resp = r#"{"plan_type": "pro",
+            "rate_limit": {"primary_window": {"used_percent": 25, "limit_window_seconds": 18000, "reset_at": 100},
+                           "secondary_window": {"used_percent": 10, "limit_window_seconds": 604800, "reset_at": 200}},
+            "additional_rate_limits": [{"limit_name": "GPT-5.5-Codex-Spark",
+                "rate_limit": {"primary_window": {"used_percent": 50, "limit_window_seconds": 18000}}}]}"#;
+        let (base, server) = serve_once("200 OK", resp);
+        let l = codex_http_at(&format!("{base}/backend-api/wham/usage"), &auth).unwrap().unwrap();
+        let req = server.join().unwrap();
+        assert!(req.starts_with("GET /backend-api/wham/usage HTTP/1.1\r\n"), "{req}");
+        assert_eq!(header(&req, "authorization"), Some("Bearer tok"));
+        assert_eq!(header(&req, "chatgpt-account-id"), Some("acc"));
+        assert_eq!(l.plan.as_deref(), Some("Pro"));
+        assert_eq!(kinds(&l.groups[0].windows), [("5h", 75.0), ("weekly", 90.0)]);
+        assert_eq!(l.groups[1].name.as_deref(), Some("GPT-5.5-Codex-Spark"));
+        assert_eq!(kinds(&l.groups[1].windows), [("5h-x", 50.0)]);
+    }
+
+    #[test]
+    fn codex_usage_endpoint_falls_back_to_app_server() {
+        let dir = TempDir::new("codex-http-fallback");
+        let auth = dir.0.join("auth.json");
+        // No sign-in file, or an API-key sign-in: not answerable over HTTP, no request.
+        assert!(codex_http_at("http://127.0.0.1:9", &auth).unwrap().is_none());
+        std::fs::write(&auth, r#"{"OPENAI_API_KEY": "sk-x", "tokens": null}"#).unwrap();
+        assert!(codex_http_at("http://127.0.0.1:9", &auth).unwrap().is_none());
+        // Rejected token or an unknown shape: the app-server takes over.
+        std::fs::write(&auth, r#"{"tokens": {"access_token": "tok", "account_id": "acc"}}"#).unwrap();
+        for (status, resp) in [("401 Unauthorized", "{}"), ("200 OK", r#"{"something_else": 1}"#), ("200 OK", "<html>")] {
+            let (base, server) = serve_once(status, resp);
+            let r = codex_http_at(&base, &auth);
+            server.join().unwrap();
+            assert!(r.unwrap().is_none(), "{status} {resp}");
+        }
+    }
+
+    // ------------------------------------------------ Codex: `codex app-server` (JSON-RPC)
+
+    /// Plays `codex app-server`: `replies[i]` are the lines it prints after the i-th message
+    /// it gets. Returns the methods it was sent.
+    fn fake_app_server(replies: Vec<Vec<String>>, timeout: Duration) -> (Result<Value, String>, Vec<String>) {
+        let (to_server, from_client) = mpsc::channel::<Value>();
+        let (to_client, rx) = mpsc::channel::<String>();
+        let server = std::thread::spawn(move || {
+            let mut methods = Vec::new();
+            let mut replies = replies.into_iter();
+            while let Ok(m) = from_client.recv() {
+                methods.push(m["method"].as_str().unwrap_or("").to_string());
+                for line in replies.next().unwrap_or_default() {
+                    let _ = to_client.send(line);
+                }
+            }
+            methods
+        });
+        let mut send = |v: Value| to_server.send(v).unwrap();
+        let r = codex_rpc(&mut send, &rx, timeout);
+        drop(to_server); // ends the fake server's loop
+        (r, server.join().unwrap())
+    }
+
+    #[test]
+    fn codex_app_server_protocol() {
+        let limits = json!({
+            "rateLimits": {"limitId": "codex", "planType": "plus",
+                "primary": {"usedPercent": 25, "windowDurationMins": 300, "resetsAt": 1},
+                "secondary": {"usedPercent": 10, "windowDurationMins": 10080, "resetsAt": 2}},
+            "rateLimitsByLimitId": {
+                "codex": {"primary": {"usedPercent": 25, "windowDurationMins": 300}},
+                "spark": {"limitName": "Spark", "primary": {"usedPercent": 50, "windowDurationMins": 300}}}
+        });
+        let replies = vec![
+            // initialize: log noise and a notification before the answer
+            vec!["WARN starting up".into(), json!({"method": "account/updated"}).to_string(), json!({"id": 1, "result": {}}).to_string()],
+            vec![], // initialized
+            vec![json!({"id": 2, "result": limits}).to_string()],
+        ];
+        let (r, methods) = fake_app_server(replies, Duration::from_secs(5));
+        assert_eq!(methods, ["initialize", "initialized", "account/rateLimits/read"]);
+        let l = codex_rpc_limits(&r.unwrap());
+        assert_eq!(l.plan.as_deref(), Some("Plus"));
+        assert_eq!(kinds(&l.groups[0].windows), [("5h", 75.0), ("weekly", 90.0)]);
+        assert_eq!(l.groups.len(), 2, "the main limit isn't repeated");
+        assert_eq!(l.groups[1].name.as_deref(), Some("Spark"));
+        assert_eq!(kinds(&l.groups[1].windows), [("5h-x", 50.0)]);
+    }
+
+    #[test]
+    fn codex_app_server_errors() {
+        let replies = vec![
+            vec![json!({"id": 1, "result": {}}).to_string()],
+            vec![],
+            vec![json!({"id": 2, "error": {"code": -32600, "message": "not logged in"}}).to_string()],
+        ];
+        let (r, _) = fake_app_server(replies, Duration::from_secs(5));
+        assert_eq!(r.err().as_deref(), Some("not logged in"));
+        // Never answers.
+        let (r, methods) = fake_app_server(vec![], Duration::from_millis(200));
+        assert_eq!(r.err().as_deref(), Some("codex app-server did not answer"));
+        assert_eq!(methods, ["initialize"]);
+    }
+
+    // ------------------------------------------------ Grok: GET /v1/billing
+
+    #[test]
+    fn grok_billing_endpoint() {
+        let resp = r#"{"config": {"currentPeriod": {"type": "USAGE_PERIOD_TYPE_WEEKLY",
+            "start": "2026-12-07T15:50:08Z", "end": "2026-12-14T15:50:08Z"}, "creditUsagePercent": 20}}"#;
+        let (base, server) = serve_once("200 OK", resp);
+        let l = grok_billing(&format!("{base}/v1/billing?format=credits"), "tok").unwrap();
+        let req = server.join().unwrap();
+        assert!(req.starts_with("GET /v1/billing?format=credits HTTP/1.1\r\n"), "{req}");
+        assert_eq!(header(&req, "authorization"), Some("Bearer tok"));
+        assert_eq!(header(&req, "x-xai-token-auth"), Some("xai-grok-cli"));
+        assert_eq!(kinds(&l.groups[0].windows), [("weekly", 80.0)]);
+        assert_eq!(l.groups[0].windows[0].resets_at, parse_iso("2026-12-14T15:50:08Z"));
+
+        for (status, resp, want) in [
+            ("401 Unauthorized", "{}", "Not authorized. Open Grok once to refresh sign-in."),
+            ("429 Too Many Requests", "{}", "Usage API rate-limited; will retry."),
+            ("200 OK", r#"{"config": {}}"#, "Unexpected Grok billing response"),
+        ] {
+            let (base, server) = serve_once(status, resp);
+            let r = grok_billing(&base, "tok");
+            server.join().unwrap();
+            assert_eq!(r.err().as_deref(), Some(want), "{status}");
+        }
+    }
+
+    // ------------------------------------------------ npm: GET /-/package/<pkg>/dist-tags
+
+    #[test]
+    fn npm_dist_tags_endpoint() {
+        let (base, server) = serve_once("200 OK", r#"{"latest": "2.1.340", "stable": "2.1.330"}"#);
+        let v = npm_dist_tag_at(&base, "@anthropic-ai/claude-code", "stable");
+        let req = server.join().unwrap();
+        assert!(req.starts_with("GET /-/package/@anthropic-ai%2fclaude-code/dist-tags HTTP/1.1\r\n"), "{req}");
+        assert_eq!(v, Ok("2.1.330".to_string()));
+
+        let (base, server) = serve_once("200 OK", r#"{"latest": "0.175.0"}"#);
+        let v = npm_dist_tag_at(&base, "@openai/codex", "stable");
+        server.join().unwrap();
+        assert_eq!(v.err().as_deref(), Some("npm has no \"stable\" version of @openai/codex"));
+
+        let (base, server) = serve_once("404 Not Found", r#"{"error": "Not found"}"#);
+        let v = npm_dist_tag_at(&base, "@openai/codex", "latest");
+        server.join().unwrap();
+        assert_eq!(v.err().as_deref(), Some("npm registry returned HTTP 404"));
+    }
+
+    // ------------------------------------------------ agy: `agy usage --json`
+
+    /// Recorded from agy 1.5.27.
+    const AGY_USAGE: &str = r#"{"conversation_id":"","status":"SUCCESS","response":"…","command":{"name":"usage","data":{"description":"…","groups":[
+        {"name":"Gemini Models","description":"Models within this group: Gemini 4 Neon","buckets":[
+            {"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.6661454439163208,"reset_time":"2026-12-12T22:01:28Z"},
+            {"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}]},
+        {"name":"Claude and GPT models","buckets":[
+            {"id":"3p-weekly","window":"weekly","remaining_fraction":1},
+            {"id":"3p-5h","window":"5h","remaining_fraction":1}]}]}}}"#;
+
+    #[test]
+    fn agy_usage_output() {
+        let l = agy_limits(AGY_USAGE).unwrap();
+        assert_eq!(l.groups.len(), 1, "only the Gemini group is kept");
+        assert_eq!(l.groups[0].name.as_deref(), Some("Gemini Models"));
+        let w = &l.groups[0].windows;
+        assert_eq!(w.iter().map(|w| (w.kind.as_str(), w.left.round())).collect::<Vec<_>>(), [("5h", 100.0), ("weekly", 67.0)]);
+        assert_eq!(w[0].resets_at, None, "an unused bucket's epoch reset is dropped");
+        assert_eq!(w[1].resets_at, parse_iso("2026-12-12T22:01:28Z"));
+
+        // No Gemini group (renamed?): everything is shown rather than nothing.
+        let other = AGY_USAGE.replace("Gemini Models", "Google Models");
+        assert_eq!(agy_limits(&other).unwrap().groups.len(), 2);
+    }
+
+    #[test]
+    fn agy_usage_output_errors() {
+        let failed = r#"{"status": "NOT_LOGGED_IN", "command": {}}"#;
+        assert_eq!(agy_limits(failed).err().as_deref(), Some("agy usage: NOT_LOGGED_IN"));
+        assert_eq!(agy_limits(r#"{"status": "SUCCESS", "command": {"data": {}}}"#).err().as_deref(), Some("agy usage returned no limit groups"));
+        assert_eq!(agy_limits("Error: not logged in").err().as_deref(), Some("Unexpected `agy usage` output"));
+    }
+
+    /// The whole agy check over real HTTP: URL, headers, response, update decision.
+    #[test]
+    fn agy_latest_over_http() {
+        let (base, server) = serve_once("200 OK", r#"{"version": "1.5.28", "url": "https://x/agy.exe", "sha512": "ab"}"#);
+        let latest = agy_latest_at(&base, "windows", "x86_64");
+        let req = server.join().unwrap();
+        assert_eq!(latest, Ok("1.5.28".to_string()));
+        assert!(req.starts_with("GET /manifests/windows_amd64.json HTTP/1.1\r\n"), "{req}");
+        assert!(req.to_lowercase().contains(&format!("user-agent: {}", USER_AGENT.to_lowercase())), "{req}");
+        let v = VersionInfo::new(Some("1.5.27".into()), latest);
+        assert!(v.update_available() && v.error.is_none());
+    }
+
+    /// A server that moved or changed: an explained error, never a made-up version.
+    #[test]
+    fn agy_latest_over_http_reports_server_changes() {
+        for (status, body, want) in [
+            ("404 Not Found", "<!doctype html><title>404 Not Found</title>", "agy release server returned HTTP 404"),
+            ("500 Internal Server Error", "", "agy release server returned HTTP 500"),
+            ("200 OK", "<!doctype html><p>moved</p>", "Unexpected agy release manifest"),
+            ("200 OK", r#"{"latest_version": "1.5.28"}"#, "Unexpected agy release manifest"),
+        ] {
+            let (base, server) = serve_once(status, body);
+            let v = VersionInfo::new(Some("1.5.27".into()), agy_latest_at(&base, "windows", "x86_64"));
+            server.join().unwrap();
+            assert_eq!(v.error.as_deref(), Some(want), "{status} {body}");
+            assert!(v.latest.is_none() && !v.update_available());
+        }
+        // No manifest for the platform: no request at all.
+        assert!(agy_latest_at("http://127.0.0.1:9", "freebsd", "x86_64").is_err());
+    }
+
+    /// app.js reads `versionError` from the snapshot.
+    #[test]
+    fn version_error_reaches_the_page() {
+        let p = Provider { version_error: Some("agy release server returned HTTP 404".into()), ..Default::default() };
+        let v = serde_json::to_value(&p).unwrap();
+        assert_eq!(v["versionError"], "agy release server returned HTTP 404");
+        assert_eq!(serde_json::to_value(Provider::default()).unwrap()["versionError"], Value::Null);
+    }
+
+    /// The agy update check copies what agy.exe does internally, so it breaks silently if a
+    /// new agy moves to another server: this checks the installed agy.exe still names the same
+    /// server and URL template, and that the server answers. Runs with the other live tests.
+    #[test]
+    #[ignore]
+    fn live_agy_release_server() {
+        let Some(bin) = find_bin("agy") else {
+            println!("agy not installed; skipped");
+            return;
+        };
+        let exe = std::fs::read(&bin).unwrap();
+        let has = |s: &str| exe.windows(s.len()).any(|w| w == s.as_bytes());
+        assert!(has(AGY_UPDATE_BASE), "{} no longer names {AGY_UPDATE_BASE}", bin.display());
+        assert!(has("%s/manifests/%s_%s%s.json"), "agy's manifest URL template changed");
+        let latest = agy_latest().expect("agy release server");
+        let current = local_version(&bin, AGY_QUIET);
+        println!("agy: installed {current:?}, newest {latest}");
+        assert!(current.is_none_or(|c| !util::is_newer(&c, &latest)), "installed agy is newer than the server's");
+    }
+
+
+    // ------------------------------------------------ live: the real endpoints and CLIs
+    //
+    // `cargo test --release live -- --ignored --nocapture` calls everything above for real,
+    // with this machine's sign-ins and installed CLIs, and fails on whatever no longer works.
+    // Most sources are undocumented, so run it after a CLI update. Not called for real:
+    // `<cli> update` (it installs) and Claude's token renewal (it rotates the real refresh
+    // token; the offline tests above cover it).
+
+    /// Every CLI subcommand the widget runs, per provider.
+    const CLI_SUBCOMMANDS: [(&str, &[&str]); 4] = [
+        ("claude", &["update"]),
+        ("codex", &["update", "app-server"]),
+        ("grok", &["update", "models"]),
+        ("agy", &["update", "usage"]),
+    ];
+
+    fn report(failures: Vec<String>) {
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    /// Claude, Codex (HTTP), Grok (HTTP, `grok models` if its token expired), `agy usage --json`.
     #[test]
     #[ignore]
     fn live_limits() {
+        let mut failures = Vec::new();
         for p in initial().iter().filter(|p| p.installed) {
             let t = Instant::now();
             match fetch_limits(&p.id) {
@@ -906,9 +1490,71 @@ mod tests {
                     for w in l.groups.iter().flat_map(|g| g.windows.iter().map(move |w| (&g.name, w))) {
                         println!("  {:?} {} [{}] {:.1}% left, resets {:?}", w.0, w.1.label, w.1.kind, w.1.left, w.1.resets_at);
                     }
+                    let rings = l.groups.iter().flat_map(|g| &g.windows).any(|w| w.kind == "5h" || w.kind == "weekly");
+                    if !rings {
+                        failures.push(format!("{}: no 5-hour or weekly window", p.id));
+                    }
                 }
-                Err(e) => println!("{}: ERROR {e} in {:.1?}", p.id, t.elapsed()),
+                Err(e) => failures.push(format!("{}: {e}", p.id)),
             }
         }
+        report(failures);
+    }
+
+    /// The fallback that `codex_http` rarely needs, run on purpose.
+    #[test]
+    #[ignore]
+    fn live_codex_app_server() {
+        if find_bin("codex").is_none() {
+            return println!("codex not installed; skipped");
+        }
+        let l = codex_app_server().expect("codex app-server");
+        println!("codex app-server: {:?} {:?}", l.plan, kinds(&l.groups[0].windows));
+        assert!(!l.groups[0].windows.is_empty());
+    }
+
+    /// `<cli> --version`, npm dist-tags, `grok update --check --json` and agy's release server.
+    #[test]
+    #[ignore]
+    fn live_versions() {
+        let mut failures = Vec::new();
+        for p in initial().iter().filter(|p| p.installed) {
+            let v = fetch_version(&p.id);
+            println!("{}: installed {:?}, newest {:?}, error {:?}", p.id, v.current, v.latest, v.error);
+            if v.current.is_none() {
+                failures.push(format!("{}: `--version` gave no version", p.id));
+            }
+            if let Some(e) = v.error {
+                failures.push(format!("{}: {e}", p.id));
+            }
+        }
+        report(failures);
+    }
+
+    /// The subcommands the widget runs still exist (`--help` only, nothing is updated).
+    #[test]
+    #[ignore]
+    fn live_cli_subcommands() {
+        let mut failures = Vec::new();
+        for (id, subs) in CLI_SUBCOMMANDS {
+            let Some(bin) = find_bin(id) else {
+                println!("{id} not installed; skipped");
+                continue;
+            };
+            let envs: &[(&str, &str)] = if id == "agy" { AGY_QUIET } else { &[] };
+            // agy (Go) prints its help to stderr.
+            let out = util::command(&bin).arg("--help").envs(envs.iter().copied()).output().unwrap();
+            let help = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            for sub in subs {
+                let listed = help
+                    .lines()
+                    .any(|l| l.trim_start().split(|c: char| c.is_whitespace() || c == '|').next() == Some(*sub));
+                println!("{id} {sub}: {}", if listed { "listed" } else { "MISSING" });
+                if !listed {
+                    failures.push(format!("{id}: `--help` no longer lists `{sub}`"));
+                }
+            }
+        }
+        report(failures);
     }
 }

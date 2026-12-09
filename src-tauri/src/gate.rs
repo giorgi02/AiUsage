@@ -31,7 +31,7 @@ pub fn policy(id: &str) -> Policy {
         // A cheap HTTPS GET, and Claude usage on claude.ai / desktop / mobile leaves no
         // local trace, so it stays on the normal refresh interval.
         "claude" => ALWAYS,
-        "codex" => Policy { min_interval: 0, max_age: 30 * 60 },
+        "codex" => Policy { min_interval: 0, max_age: 15 * 60 },
         // One weekly pool shared with grok.com, which leaves no local trace either, but it
         // moves slowly: a look every 15 minutes is plenty when the CLI isn't in use.
         "grok" => Policy { min_interval: 0, max_age: 15 * 60 },

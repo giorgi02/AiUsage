@@ -250,6 +250,7 @@ fn apply_version(p: &mut Provider, v: providers::VersionInfo) {
         p.version = v.current;
     }
     p.latest = v.latest;
+    p.version_error = v.error;
 }
 
 // ---------------------------------------------------------------- commands
@@ -680,4 +681,24 @@ fn main() {
         })
         .run(tauri::generate_context!())
         .expect("error while running AI Usage");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use providers::VersionInfo;
+
+    #[test]
+    fn version_check_error_shown_then_cleared() {
+        let mut p = Provider { version: Some("1.5.27".into()), ..Default::default() };
+        // `--version` failed too: the known version stays, the check's error is shown.
+        apply_version(&mut p, VersionInfo { error: Some("agy release server returned HTTP 404".into()), ..Default::default() });
+        assert_eq!(p.version.as_deref(), Some("1.5.27"));
+        assert_eq!(p.version_error.as_deref(), Some("agy release server returned HTTP 404"));
+        assert!(!p.update_available && p.latest.is_none());
+        // The next good check clears it.
+        apply_version(&mut p, VersionInfo { current: Some("1.5.27".into()), latest: Some("1.5.28".into()), error: None });
+        assert!(p.version_error.is_none() && p.update_available);
+        assert_eq!(p.latest.as_deref(), Some("1.5.28"));
+    }
 }

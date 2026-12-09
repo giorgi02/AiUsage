@@ -142,6 +142,7 @@ function renderPop() {
   }
   if (p.error) h += `<div class="err">${esc(p.error)}</div>`;
   if (p.updateError) h += `<div class="err">Update failed: ${esc(p.updateError)}</div>`;
+  if (p.versionError) h += `<div class="err">Couldn't check for updates: ${esc(p.versionError)}</div>`;
 
   const updated = p.limitsSupported && p.updatedAt ? 'Updated ' + ago(p.updatedAt) : '';
   h += `<div class="foot"><span>${updated}</span>`;

@@ -380,6 +380,9 @@ mod tests {
         assert_eq!(extract_version("2.1.334 (Claude Code)").as_deref(), Some("2.1.334"));
         assert_eq!(extract_version("codex-cli 0.173.0").as_deref(), Some("0.173.0"));
         assert_eq!(extract_version("grok 1.0.98 (11c359439e88)").as_deref(), Some("1.0.98"));
+        assert_eq!(extract_version("grok 1.0.106 (f5c6f2a85b5a) [stable]").as_deref(), Some("1.0.106"));
+        assert_eq!(extract_version("1.5.27\n").as_deref(), Some("1.5.27"), "agy");
+        assert_eq!(extract_version("Usage of agy.exe:"), None);
         assert!(is_newer("2.1.340", "2.1.334"));
         assert!(!is_newer("2.1.334", "2.1.334"));
         assert!(is_newer("0.180.0", "0.173.0"));
