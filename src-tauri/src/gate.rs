@@ -26,6 +26,10 @@ const ALWAYS: Policy = Policy { min_interval: 0, max_age: 0 };
 const RETRY_BASE: i64 = 60;
 const RETRY_MAX: i64 = 15 * 60;
 
+/// A failed version check (offline, a release server down) is retried after this long
+/// instead of at the next hourly check.
+const VERSION_RETRY: i64 = 10 * 60;
+
 pub fn policy(id: &str) -> Policy {
     match id {
         // A cheap HTTPS GET, and Claude usage on claude.ai / desktop / mobile leaves no
@@ -48,7 +52,7 @@ pub fn activity(id: &str) -> Option<u64> {
     let h = util::home();
     let (paths, depth): (Vec<PathBuf>, u32) = match id {
         // Never gated (see `policy`); the signature only ends a failure backoff early.
-        "claude" => (vec![h.join(".claude").join(".credentials.json")], 0),
+        "claude" => (vec![util::claude_home().join(".credentials.json")], 0),
         // sessions/YYYY/MM/DD/rollout-*.jsonl; reading the limits doesn't write here.
         "codex" => {
             let base = util::codex_home();
@@ -88,6 +92,8 @@ pub struct Gate {
     tried_sig: Option<u64>,
     /// Earliest reset time (unix s) still in the future at the last good fetch.
     next_reset: Option<i64>,
+    /// When to retry the version check that failed last.
+    version_retry: Option<i64>,
 }
 
 impl Gate {
@@ -119,6 +125,15 @@ impl Gate {
     /// Never tried: a provider that was just added to the widget.
     pub fn is_new(&self) -> bool {
         self.last_try.is_none()
+    }
+
+    /// A failed version check is due for its retry.
+    pub fn version_due(&self, now: i64) -> bool {
+        self.version_retry.is_some_and(|t| t <= now)
+    }
+
+    pub fn record_version(&mut self, now: i64, ok: bool) {
+        self.version_retry = (!ok).then_some(now + VERSION_RETRY);
     }
 
     pub fn record(&mut self, now: i64, sig: Option<u64>, ok: bool, next_reset: Option<i64>) {
@@ -208,6 +223,17 @@ mod tests {
         g.record(2000, Some(1), true, None);
         g.record(2100, Some(1), false, None);
         assert!(g.due(2160, Some(1), ALWAYS, false), "a success resets the backoff");
+    }
+
+    #[test]
+    fn failed_version_check_retried_early() {
+        let mut g = Gate::default();
+        assert!(!g.version_due(0));
+        g.record_version(1000, false);
+        assert!(!g.version_due(1000 + VERSION_RETRY - 1));
+        assert!(g.version_due(1000 + VERSION_RETRY));
+        g.record_version(2000, true);
+        assert!(!g.version_due(i64::MAX), "a good check ends the retries");
     }
 
     #[test]

@@ -84,9 +84,15 @@ impl VersionInfo {
         VersionInfo { current, latest, error }
     }
 
+    #[cfg(test)]
     pub fn update_available(&self) -> bool {
-        matches!((&self.latest, &self.current), (Some(l), Some(c)) if util::is_newer(l, c))
+        update_available(self.latest.as_deref(), self.current.as_deref())
     }
+}
+
+/// Is `latest` newer than the installed `current`? Unknown either way: no.
+pub fn update_available(latest: Option<&str>, current: Option<&str>) -> bool {
+    matches!((latest, current), (Some(l), Some(c)) if util::is_newer(l, c))
 }
 
 /// Every supported harness, in the default order.
@@ -167,7 +173,7 @@ fn bad_status(status: u16) -> String {
 // ---------------------------------------------------------------- Claude Code
 
 fn claude_dir() -> PathBuf {
-    util::home().join(".claude")
+    util::claude_home()
 }
 
 fn read_json(path: &Path) -> Result<Value, String> {
@@ -341,6 +347,12 @@ fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
     tmp.push(".aiusage-tmp");
     let tmp = PathBuf::from(tmp);
     if std::fs::write(&tmp, data).is_ok() {
+        // The rename puts the temp file's permissions in place: keep the sign-in private
+        // (Claude Code saves it as 0600) instead of the umask default.
+        #[cfg(unix)]
+        if let Ok(m) = std::fs::metadata(path) {
+            let _ = std::fs::set_permissions(&tmp, m.permissions());
+        }
         for _ in 0..5 {
             if std::fs::rename(&tmp, path).is_ok() {
                 return Ok(());
@@ -398,7 +410,12 @@ fn claude_usage(url: &str, token: &str) -> Result<Vec<Win>, String> {
         s => return Err(bad_status(s)),
     }
     let v: Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
-    Ok(claude_limits(&v).unwrap_or_else(|| claude_legacy(&v)))
+    let wins = claude_limits(&v).unwrap_or_else(|| claude_legacy(&v));
+    // Neither known shape: say so, rather than show empty rings as a good fetch.
+    if wins.is_empty() {
+        return Err("Unexpected Claude usage response".into());
+    }
+    Ok(wins)
 }
 
 /// `limits[]`: session, weekly_all and per-model weekly_scoped entries (e.g. Fable).
@@ -590,8 +607,8 @@ fn codex_app_server() -> Result<Limits, String> {
         let _ = stdin.flush();
     };
     let result = codex_rpc(&mut send, &rx, Duration::from_secs(45));
-    let _ = child.kill();
-    let _ = child.wait();
+    // The whole tree: started through npm's `codex.cmd`, `child` is only the shim.
+    util::kill_tree(&mut child);
     Ok(codex_rpc_limits(&result?))
 }
 
@@ -854,7 +871,7 @@ fn grok_version_check(out: &str) -> Result<(Option<String>, String), String> {
 
 /// Claude Code's own update channel ("latest" or "stable").
 fn claude_channel() -> String {
-    std::fs::read(util::home().join(".claude").join("settings.json"))
+    std::fs::read(util::claude_home().join("settings.json"))
         .ok()
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
         .and_then(|v| v["autoUpdatesChannel"].as_str().map(String::from))
@@ -1137,8 +1154,10 @@ mod tests {
             ("401 Unauthorized", "Not authorized. Open Claude Code once to refresh sign-in."),
             ("429 Too Many Requests", "Usage API rate-limited; will retry."),
             ("500 Internal Server Error", "Usage API returned HTTP 500"),
+            // A reshaped response must not pass for a good fetch with no windows.
+            ("200 OK", "Unexpected Claude usage response"),
         ] {
-            let (base, server) = serve_once(status, "{}");
+            let (base, server) = serve_once(status, r#"{"usage": {"session": 30}}"#);
             let r = claude_usage(&base, "tok");
             server.join().unwrap();
             assert_eq!(r.err().as_deref(), Some(want), "{status}");

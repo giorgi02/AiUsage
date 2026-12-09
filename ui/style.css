@@ -157,3 +157,6 @@ button:disabled { opacity: 0.6; cursor: default; }
 button.upd { background: #2f6bf0; border-color: #2f6bf0; }
 button.upd:hover { background: #3f7bff; }
 button.ref { padding: 3px 8px; }
+button.ref span { display: inline-block; }
+button.ref.spin span { animation: spin 0.9s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }

@@ -84,8 +84,51 @@ impl Shared {
             let _ = std::fs::create_dir_all(d);
         }
         if let Ok(b) = serde_json::to_vec_pretty(&*c) {
-            let _ = std::fs::write(&self.cfg_path, b);
+            // Via a temp file, so a crash or power loss mid-write can't leave half a config.
+            let tmp = self.cfg_path.with_extension("json.tmp");
+            if std::fs::write(&tmp, &b).is_err() || std::fs::rename(&tmp, &self.cfg_path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+                let _ = std::fs::write(&self.cfg_path, b);
+            }
         }
+    }
+}
+
+/// Reads the config file. One that can't be parsed is kept aside as `config.json.bad`
+/// (the next save replaces it with the defaults), so the settings in it aren't lost.
+fn load_cfg(path: &std::path::Path) -> Config {
+    let Ok(b) = std::fs::read(path) else { return Config::default() };
+    serde_json::from_slice(&b).unwrap_or_else(|_| {
+        let _ = std::fs::write(path.with_extension("json.bad"), &b);
+        Config::default()
+    })
+}
+
+/// "Refresh now": marks every agent on the widget as loading (the popup's refresh button
+/// spins until its fetch is done) and wakes the worker to fetch them all.
+fn refresh_all(app: &AppHandle) {
+    let s = app.state::<Shared>();
+    let changed = {
+        let mut list = s.providers.lock().unwrap();
+        let mut changed = false;
+        for p in list.iter_mut().filter(|p| p.enabled && p.installed && p.limits_supported) {
+            changed |= !p.loading;
+            p.loading = true;
+        }
+        changed
+    };
+    if changed {
+        emit(app);
+    }
+    s.refresh_now();
+}
+
+/// With no agents picked yet, an installed agent is shown. Called with the provider list
+/// locked, so it reads the pick at that moment: one saved by `set_agents` while a fetch
+/// was running is never overridden by its result.
+fn show_if_auto(app: &AppHandle, p: &mut Provider) {
+    if app.state::<Shared>().cfg.lock().unwrap().agents.is_none() {
+        p.enabled = p.installed;
     }
 }
 
@@ -169,8 +212,6 @@ fn next_reset(groups: &[providers::Group], now: i64) -> Option<i64> {
 
 fn cycle(app: &AppHandle, versions: bool, force: bool, gates: &mut HashMap<String, gate::Gate>) {
     let agents = app.state::<Shared>().cfg.lock().unwrap().agents.clone();
-    // Never configured: every installed agent is shown, as it gets installed.
-    let auto = agents.is_none();
     std::thread::scope(|scope| {
         for (id, gate) in gates.iter_mut() {
             let id = id.as_str();
@@ -181,6 +222,7 @@ fn cycle(app: &AppHandle, versions: bool, force: bool, gates: &mut HashMap<Strin
                 *gate = gate::Gate::default();
                 with_provider(app, id, |p| {
                     p.installed = installed;
+                    p.enabled = false;
                     p.loading = true;
                     p.plan = None;
                     p.groups.clear();
@@ -191,17 +233,16 @@ fn cycle(app: &AppHandle, versions: bool, force: bool, gates: &mut HashMap<Strin
             }
             let now = util::now();
             let sig = gate::activity(id);
-            // Just added (or the first cycle): its version is wanted too.
-            let versions = versions || gate.is_new();
+            // Just added (or the first cycle), or the last check failed: its version is
+            // wanted too.
+            let versions = versions || gate.is_new() || gate.version_due(now);
             let fetch = installed && providers::has_limits(id) && gate.due(now, sig, gate::policy(id), force);
             if !fetch && !(installed && versions) {
                 // Not installed, or nothing new since the last good fetch (keep showing
                 // it): settled right here, without a thread.
                 with_provider(app, id, |p| {
                     p.installed = installed;
-                    if auto {
-                        p.enabled = installed;
-                    }
+                    show_if_auto(app, p);
                     p.loading = false;
                 });
                 continue;
@@ -217,9 +258,7 @@ fn cycle(app: &AppHandle, versions: bool, force: bool, gates: &mut HashMap<Strin
                 let now = util::now();
                 with_provider(app, id, |p| {
                     p.installed = true;
-                    if auto {
-                        p.enabled = true;
-                    }
+                    show_if_auto(app, p);
                     p.loading = false;
                     match limits {
                         Some(Ok(l)) => {
@@ -237,6 +276,7 @@ fn cycle(app: &AppHandle, versions: bool, force: bool, gates: &mut HashMap<Strin
                 });
                 if versions {
                     let v = providers::fetch_version(id);
+                    gate.record_version(util::now(), v.error.is_none());
                     with_provider(app, id, |p| apply_version(p, v));
                 }
             });
@@ -245,11 +285,15 @@ fn cycle(app: &AppHandle, versions: bool, force: bool, gates: &mut HashMap<Strin
 }
 
 fn apply_version(p: &mut Provider, v: providers::VersionInfo) {
-    p.update_available = v.update_available();
     if v.current.is_some() {
         p.version = v.current;
     }
-    p.latest = v.latest;
+    // A failed check (offline, say) keeps the last known newest version, so a pending
+    // update stays offered instead of disappearing until the next good check.
+    if v.latest.is_some() {
+        p.latest = v.latest;
+    }
+    p.update_available = providers::update_available(p.latest.as_deref(), p.version.as_deref());
     p.version_error = v.error;
 }
 
@@ -261,8 +305,8 @@ fn get_snapshot(state: State<Shared>) -> Vec<Provider> {
 }
 
 #[tauri::command]
-fn refresh(state: State<Shared>) {
-    state.refresh_now();
+fn refresh(app: AppHandle) {
+    refresh_all(&app);
 }
 
 /// Sets the agents shown on the widget, in order, and returns the new provider list.
@@ -272,14 +316,19 @@ fn set_agents(app: AppHandle, ids: Vec<String>) -> Vec<Provider> {
     let s = app.state::<Shared>();
     s.cfg.lock().unwrap().agents = Some(ids.clone());
     s.save_cfg();
-    let list = {
+    let (list, added) = {
         let mut list = s.providers.lock().unwrap();
+        let added = list.iter().any(|p| !p.enabled && ids.contains(&p.id));
         providers::apply_agents(&mut list, Some(&ids));
-        list.clone()
+        (list.clone(), added)
     };
     let _ = app.emit("snapshot", &list);
-    // A newly added agent is fetched now, a removed one is dropped by the cycle.
-    let _ = s.wake_tx.send(false);
+    // A newly added agent is fetched now. Reordering or removing needs no fetch (the next
+    // cycle drops a removed one's numbers), and waking anyway would call the ungated
+    // sources (Claude) on every click.
+    if added {
+        let _ = s.wake_tx.send(false);
+    }
     list
 }
 
@@ -571,7 +620,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         .menu(&menu)
         .show_menu_on_left_click(true)
         .on_menu_event(move |app, ev| match ev.id().as_ref() {
-            "refresh" => app.state::<Shared>().refresh_now(),
+            "refresh" => refresh_all(app),
             "manage" => show_admin(app),
             "show" => {
                 if let Some(w) = app.get_webview_window("main") {
@@ -646,10 +695,7 @@ fn main() {
         ])
         .setup(|app| {
             let cfg_path = app.path().app_config_dir()?.join("config.json");
-            let cfg: Config = std::fs::read(&cfg_path)
-                .ok()
-                .and_then(|b| serde_json::from_slice(&b).ok())
-                .unwrap_or_default();
+            let cfg = load_cfg(&cfg_path);
             if cfg.on_top {
                 if let Some(w) = app.get_webview_window("main") {
                     apply_on_top(&w, true);
@@ -700,5 +746,28 @@ mod tests {
         apply_version(&mut p, VersionInfo { current: Some("1.5.27".into()), latest: Some("1.5.28".into()), error: None });
         assert!(p.version_error.is_none() && p.update_available);
         assert_eq!(p.latest.as_deref(), Some("1.5.28"));
+        // A failed check after that (offline) keeps the pending update on offer.
+        apply_version(&mut p, VersionInfo { error: Some("No connection to registry.npmjs.org; will retry.".into()), ..Default::default() });
+        assert!(p.update_available && p.version_error.is_some());
+        assert_eq!(p.latest.as_deref(), Some("1.5.28"));
+        // Once the update is installed, the kept version is no longer newer.
+        apply_version(&mut p, VersionInfo { current: Some("1.5.28".into()), ..Default::default() });
+        assert!(!p.update_available);
+    }
+
+    #[test]
+    fn unreadable_config_kept_aside() {
+        let dir = std::env::temp_dir().join(format!("aiusage-cfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(&path, r#"{"x": 10, "y": 20, "agents": ["claude"]}"#).unwrap();
+        let c = load_cfg(&path);
+        assert_eq!((c.x, c.y, c.agents.as_deref()), (Some(10), Some(20), Some(&["claude".to_string()][..])));
+        std::fs::write(&path, r#"{"x": 10, "refreshSecs": "fast"}"#).unwrap();
+        let c = load_cfg(&path);
+        assert!(c.x.is_none());
+        let bad = std::fs::read_to_string(dir.join("config.json.bad")).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(bad.contains("fast"), "the unreadable file is kept");
     }
 }

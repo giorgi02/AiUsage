@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::cmp::Ordering;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub fn now() -> i64 {
@@ -20,6 +21,15 @@ pub fn home() -> PathBuf {
 /// Codex's data directory (`CODEX_HOME`, else `~/.codex`).
 pub fn codex_home() -> PathBuf {
     std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".codex"))
+}
+
+/// Claude Code's config directory (`CLAUDE_CONFIG_DIR`, else `~/.claude`): its sign-in,
+/// settings and refresh locks live here.
+pub fn claude_home() -> PathBuf {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home().join(".claude"))
 }
 
 /// Finds a CLI (cached). A cached path is re-resolved only once it stops existing, so an
@@ -94,6 +104,53 @@ pub fn run(bin: &Path, args: &[&str], timeout: Duration) -> Result<String, Strin
     run_env(bin, args, &[], timeout)
 }
 
+/// How long to wait for a finished command's output pipes to close. A process it left
+/// behind (an MCP server, an updater) inherits them and can hold them open for as long as
+/// it runs; waiting for that would hang the caller.
+const PIPE_GRACE: Duration = Duration::from_secs(2);
+
+/// Reads a pipe on its own thread into a buffer that can be taken at any time.
+struct Drain(std::thread::JoinHandle<()>, Arc<Mutex<Vec<u8>>>);
+
+impl Drain {
+    fn new(mut r: impl Read + Send + 'static) -> Self {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let b = buf.clone();
+        let t = std::thread::spawn(move || {
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = r.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                b.lock().unwrap().extend_from_slice(&chunk[..n]);
+            }
+        });
+        Drain(t, buf)
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.1.lock().unwrap()).into_owned()
+    }
+}
+
+/// Kills `child` and everything it started (on Windows a `.cmd` shim's `cmd.exe` would
+/// otherwise die alone and leave the real CLI running), then reaps it.
+pub fn kill_tree(child: &mut Child) {
+    #[cfg(windows)]
+    {
+        let taskkill = std::env::var_os("SystemRoot")
+            .map(|r| PathBuf::from(r).join("System32").join("taskkill.exe"))
+            .unwrap_or_else(|| "taskkill".into());
+        let _ = command(&taskkill)
+            .args(["/PID", &child.id().to_string(), "/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// [`run`] with extra environment variables for the child.
 pub fn run_env(bin: &Path, args: &[&str], envs: &[(&str, &str)], timeout: Duration) -> Result<String, String> {
     let mut child = command(bin)
@@ -101,34 +158,29 @@ pub fn run_env(bin: &Path, args: &[&str], envs: &[(&str, &str)], timeout: Durati
         .envs(envs.iter().copied())
         .spawn()
         .map_err(|e| e.to_string())?;
-    let mut out = child.stdout.take().expect("piped stdout");
-    let mut err = child.stderr.take().expect("piped stderr");
-    let t_out = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = out.read_to_string(&mut s);
-        s
-    });
-    let t_err = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = err.read_to_string(&mut s);
-        s
-    });
+    let out = Drain::new(child.stdout.take().expect("piped stdout"));
+    let err = Drain::new(child.stderr.take().expect("piped stderr"));
     let start = Instant::now();
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break s,
             Ok(None) => {}
-            Err(e) => return Err(e.to_string()),
+            Err(e) => {
+                kill_tree(&mut child);
+                return Err(e.to_string());
+            }
         }
         if start.elapsed() > timeout {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_tree(&mut child);
             return Err("timed out".into());
         }
         std::thread::sleep(Duration::from_millis(100));
     };
-    let stdout = t_out.join().unwrap_or_default();
-    let stderr = t_err.join().unwrap_or_default();
+    let grace = Instant::now() + PIPE_GRACE;
+    while !(out.0.is_finished() && err.0.is_finished()) && Instant::now() < grace {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (stdout, stderr) = (out.text(), err.text());
     if status.success() {
         Ok(stdout)
     } else {
@@ -326,13 +378,49 @@ pub fn extract_version(s: &str) -> Option<String> {
 }
 
 pub fn is_newer(latest: &str, current: &str) -> bool {
-    let parse = |v: &str| -> Vec<u64> {
-        v.split(['.', '-', '+'])
-            .take(3)
-            .map(|x| x.parse().unwrap_or(0))
-            .collect()
-    };
-    parse(latest) > parse(current)
+    version_cmp(latest, current) == Ordering::Greater
+}
+
+/// Semver precedence: `x.y.z` numerically, then a release ranks above its prereleases
+/// (`2.0.0` > `2.0.0-rc.1`), whose dot-separated parts compare numerically where they are
+/// numbers. Build metadata (`+…`) is ignored.
+fn version_cmp(a: &str, b: &str) -> Ordering {
+    fn split(v: &str) -> (Vec<u64>, Option<&str>) {
+        let v = v.split('+').next().unwrap_or(v);
+        let (core, pre) = match v.split_once('-') {
+            Some((c, p)) => (c, Some(p)),
+            None => (v, None),
+        };
+        let mut nums: Vec<u64> = core.split('.').take(3).map(|x| x.parse().unwrap_or(0)).collect();
+        nums.resize(3, 0);
+        (nums, pre)
+    }
+    fn pre_cmp(a: &str, b: &str) -> Ordering {
+        let (mut a, mut b) = (a.split('.'), b.split('.'));
+        loop {
+            let o = match (a.next(), b.next()) {
+                (None, None) => return Ordering::Equal,
+                (None, Some(_)) => return Ordering::Less,
+                (Some(_), None) => return Ordering::Greater,
+                (Some(x), Some(y)) => match (x.parse::<u64>(), y.parse::<u64>()) {
+                    (Ok(m), Ok(n)) => m.cmp(&n),
+                    (Ok(_), Err(_)) => Ordering::Less,
+                    (Err(_), Ok(_)) => Ordering::Greater,
+                    _ => x.cmp(y),
+                },
+            };
+            if o != Ordering::Equal {
+                return o;
+            }
+        }
+    }
+    let ((na, pa), (nb, pb)) = (split(a), split(b));
+    na.cmp(&nb).then_with(|| match (pa, pb) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(x), Some(y)) => pre_cmp(x, y),
+    })
 }
 
 pub fn capitalize(s: &str) -> String {
@@ -386,5 +474,31 @@ mod tests {
         assert!(is_newer("2.1.340", "2.1.334"));
         assert!(!is_newer("2.1.334", "2.1.334"));
         assert!(is_newer("0.180.0", "0.173.0"));
+        // Prereleases.
+        assert!(is_newer("2.0.0", "2.0.0-rc.1"), "the release replaces its release candidate");
+        assert!(!is_newer("2.0.0-rc.1", "2.0.0"));
+        assert!(is_newer("2.0.0-rc.2", "2.0.0-rc.1"));
+        assert!(is_newer("2.0.0-rc.10", "2.0.0-rc.9"), "numeric parts compare as numbers");
+        assert!(is_newer("2.0.0-rc.1", "1.9.9"));
+        assert!(!is_newer("1.0.0+build.5", "1.0.0"), "build metadata is ignored");
+        assert!(is_newer("1.10", "1.9.5"), "missing parts count as 0");
+    }
+
+    /// A process the command leaves behind keeps its output pipes open: the result must
+    /// not wait for it.
+    #[cfg(windows)]
+    #[test]
+    fn run_returns_despite_leftover_process() {
+        let cmd = std::env::var_os("ComSpec").map(PathBuf::from).unwrap_or_else(|| "cmd.exe".into());
+        let t = Instant::now();
+        let out = run(&cmd, &["/c", "echo hi & start /b ping -n 8 127.0.0.1 >nul"], Duration::from_secs(20));
+        assert_eq!(out.as_deref().map(str::trim), Ok("hi"));
+        assert!(t.elapsed() < PIPE_GRACE + Duration::from_secs(2), "took {:?}", t.elapsed());
+
+        // A timeout kills the whole tree and returns at once.
+        let t = Instant::now();
+        let out = run(&cmd, &["/c", "ping -n 30 127.0.0.1"], Duration::from_millis(500));
+        assert_eq!(out.err().as_deref(), Some("timed out"));
+        assert!(t.elapsed() < Duration::from_secs(5), "took {:?}", t.elapsed());
     }
 }

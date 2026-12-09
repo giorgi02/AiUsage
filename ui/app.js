@@ -49,6 +49,9 @@ function cur(w) {
   return w.resetsAt && w.resetsAt <= now() ? { ...w, left: 100, resetsAt: null, rolled: true } : w;
 }
 
+/** Some window reset since the last good fetch, so its "full" is a guess. */
+const rolledOver = (p) => p.groups.some((g) => g.windows.some((w) => w.resetsAt && w.resetsAt <= now()));
+
 /** Lowest remaining window of a kind across all groups (drives the rings). */
 function worst(p, kind) {
   let w = null;
@@ -95,7 +98,9 @@ function renderList(force) {
   const shown = providers.filter((p) => p.enabled && p.installed);
   // Nothing picked (or none of the picked CLIs found): a "+" that opens the agents window.
   const html = !shown.length ? '<div class="prov add" title="Add agents">+</div>' : shown.map((p) => {
-    const err = p.error && !p.groups.length ? ' err' : '';
+    // Failing with nothing current to show: no numbers yet, or numbers from before a reset.
+    // A short outage with fresh numbers doesn't dim the icon.
+    const err = p.error && (!p.groups.length || rolledOver(p)) ? ' err' : '';
     const dot = p.updateAvailable ? '<i class="dot"></i>' : '';
     return `<div class="prov${err}" data-id="${p.id}"><svg viewBox="0 0 46 46">${rings(p)}</svg><img src="icons/${p.id}.png" alt="">${dot}</div>`;
   }).join('');
@@ -148,7 +153,9 @@ function renderPop() {
   h += `<div class="foot"><span>${updated}</span>`;
   if (p.updating) h += `<button disabled>Updating…</button>`;
   else if (p.updateAvailable) h += `<button class="upd" data-act="update" data-id="${p.id}">Update to ${esc(p.latest)}</button>`;
-  h += `<button class="ref" data-act="refresh" title="Refresh now">⟳</button></div>`;
+  h += p.loading
+    ? `<button class="ref spin" disabled title="Refreshing…"><span>⟳</span></button></div>`
+    : `<button class="ref" data-act="refresh" title="Refresh now"><span>⟳</span></button></div>`;
   if (h === popHtml) return;
   popHtml = h;
   pop.innerHTML = h;
