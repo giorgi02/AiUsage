@@ -7,20 +7,23 @@ const GAP = 8;
 const col = document.getElementById('col');
 const list = document.getElementById('list');
 const pop = document.getElementById('pop');
+const probe = document.getElementById('probe');
 const handle = document.getElementById('handle');
 
 let providers = [];
 let live = false;     // a snapshot event has arrived (newer than the initial get_snapshot)
 let hoverId = null;   // provider whose popup is wanted
 let hoverEl = null;
-let expanded = false; // the window is grown to hold the popup
-let winKey = '';      // popup-window size it was last grown to
 let syncing = null;   // the sync() pass in flight
-let dirty = false;    // hover or popup content changed since that pass measured them
+let dirty = false;    // something changed since that pass measured it
 let listHtml = '';    // what #list and #pop currently show
 let popHtml = '';
-let baseKey = '';
+let stageKey = '';    // bar size, window size and direction the window was last given
+let stageW = 0;       // that window size
+let stageH = 0;
+let shapeKey = '';    // the popup's rectangles last made visible
 let collapseTimer = 0;
+const heights = new Map(); // provider id → its popup's { html, h } as last measured
 let horiz = false;    // icons in a row, popup above/below instead of beside
 let ready = false;    // orientation known; don't size the window before that
 
@@ -112,18 +115,10 @@ function renderList(force) {
     hoverEl = list.querySelector(`[data-id="${hoverId}"]`);
     if (!hoverEl) hidePop(); // the hovered provider is gone
   }
-
-  const w = Math.ceil(col.offsetWidth), h = Math.ceil(col.offsetHeight);
-  const key = `${w}x${h}`;
-  if (key !== baseKey) {
-    baseKey = key;
-    invoke('set_base', { w, h });
-  }
+  sync(); // the bar may have a new size
 }
 
-function renderPop() {
-  const p = providers.find((x) => x.id === hoverId);
-  if (!p) return;
+function popOf(p) {
   let h = `<div class="ph"><img src="icons/${p.id}.png" alt=""><b>${esc(p.name)}</b>`;
   if (p.plan) h += `<span class="plan">${esc(p.plan)}</span>`;
   h += `<span class="ver">${p.version ? 'v' + esc(p.version) : ''}</span></div>`;
@@ -156,65 +151,100 @@ function renderPop() {
   h += p.loading
     ? `<button class="ref spin" disabled title="Refreshing…"><span>⟳</span></button></div>`
     : `<button class="ref" data-act="refresh" title="Refresh now"><span>⟳</span></button></div>`;
+  return h;
+}
+
+function renderPop() {
+  const p = providers.find((x) => x.id === hoverId);
+  if (!p) return;
+  const h = popOf(p);
   if (h === popHtml) return;
   popHtml = h;
   pop.innerHTML = h;
 }
 
-/** Positions the popup in a W×H window: beside the column, or above/below the row. */
-function placePop(el, W, H, ph) {
-  const cls = document.body.classList;
+/** How tall a provider's popup is, whether or not it is the one being shown. */
+function popHeight(p) {
+  const html = popOf(p), known = heights.get(p.id);
+  if (known && known.html === html) return known.h;
+  probe.innerHTML = html;
+  const h = probe.offsetHeight;
+  probe.innerHTML = '';
+  heights.set(p.id, { html, h });
+  return h;
+}
+
+/** Positions the popup in the window: beside the hovered icon's column, or above/below its row. */
+function placePop() {
+  const cls = document.body.classList, ph = pop.offsetHeight;
   if (horiz) {
-    const colX = cls.contains('left') ? W - col.offsetWidth : 0;
-    const x = colX + el.offsetLeft - 4;
-    pop.style.left = `${Math.min(Math.max(0, x), W - POP_W)}px`;
-    pop.style.top = cls.contains('up') ? '0px' : `${col.offsetHeight + GAP}px`;
+    const colX = cls.contains('left') ? stageW - col.offsetWidth : 0;
+    const x = colX + hoverEl.offsetLeft - 4;
+    pop.style.left = `${Math.min(Math.max(0, x), stageW - POP_W)}px`;
+    pop.style.top = `${cls.contains('up') ? stageH - col.offsetHeight - GAP - ph : col.offsetHeight + GAP}px`;
   } else {
-    const colY = cls.contains('up') ? H - col.offsetHeight : 0;
+    const colY = cls.contains('up') ? stageH - col.offsetHeight : 0;
     pop.style.left = '';
-    pop.style.top = `${Math.min(Math.max(0, colY + el.offsetTop - 4), H - ph)}px`;
+    pop.style.top = `${Math.min(Math.max(0, colY + hoverEl.offsetTop - 4), stageH - ph)}px`;
   }
-}
-
-/** Grows the window to fit the popup next to the hovered icon. */
-async function grow() {
-  const el = hoverEl;
-  pop.style.visibility = 'hidden';
-  pop.hidden = false;
-  const ph = pop.offsetHeight, baseW = col.offsetWidth, baseH = col.offsetHeight;
-  const W = horiz ? Math.max(baseW, POP_W) : baseW + GAP + POP_W;
-  const H = horiz ? baseH + GAP + ph : Math.max(baseH, ph);
-  const key = `${W}x${H}`;
-  if (key !== winKey) {
-    const [left, up] = await invoke('plan_expand', { w: W, h: H });
-    if (dirty) return; // measured for a state that's gone; the next pass starts over
-    // The bar keeps its place on screen: it sticks to the side the window doesn't grow
-    // from. On the first growth the window is still bar-sized, so this can't be seen.
-    const cls = document.body.classList;
-    cls.toggle('left', left);
-    cls.toggle('up', up);
-    placePop(el, W, H, ph);
-    expanded = true;
-    await invoke('expand', { w: W, h: H, left, up });
-    winKey = key;
-  } else {
-    placePop(el, W, H, ph);
-  }
-  if (!dirty) pop.style.visibility = '';
-}
-
-async function shrink() {
-  if (!expanded) return;
-  await invoke('collapse');
-  expanded = false;
-  winKey = '';
-  document.body.classList.remove('left', 'up');
 }
 
 /**
- * Brings the window in line with the hover state. Passes never overlap: a change that
- * arrives while one is waiting for the backend is handled by another pass afterwards, so
- * a stale measurement can't resize the window last. Resolves once everything has settled.
+ * Sizes the window for the bar plus the tallest popup of all, not just the hovered one.
+ * So hovering never moves or resizes the window, which would show for a frame: the old
+ * picture stays at the window's top-left until the page has repainted, and a bar pinned
+ * to the bottom or right edge would jump. The window changes only when the bar or the
+ * tallest popup changes size, or after a move to a place where the popup must open the
+ * other way.
+ */
+async function stage() {
+  const bw = col.offsetWidth, bh = col.offsetHeight;
+  let ph = 0;
+  for (const p of providers) if (p.enabled && p.installed) ph = Math.max(ph, popHeight(p));
+  const w = !ph ? bw : horiz ? Math.max(bw, POP_W) : bw + GAP + POP_W;
+  const h = !ph ? bh : horiz ? bh + GAP + ph : Math.max(bh, ph);
+  const size = { bw, bh, w, h };
+  const [left, up] = await invoke('plan_stage', { stage: size });
+  const key = [bw, bh, w, h, left, up].join();
+  if (key === stageKey || dirty) return;
+  // The bar keeps its place on screen: it sticks to the side the window doesn't extend to.
+  const cls = document.body.classList;
+  cls.toggle('left', left);
+  cls.toggle('up', up);
+  stageW = w;
+  stageH = h;
+  await invoke('set_stage', { stage: size, left, up });
+  stageKey = key;
+  shapeKey = ''; // set_stage leaves only the bar visible
+}
+
+/** The popup and the strip between it and the bar, which the mouse crosses to reach it. */
+function popRects() {
+  const b = col.getBoundingClientRect(), p = pop.getBoundingClientRect();
+  const strip = horiz
+    ? [Math.max(b.left, p.left), Math.min(b.bottom, p.bottom), Math.min(b.right, p.right), Math.max(b.top, p.top)]
+    : [Math.min(b.right, p.right), Math.max(b.top, p.top), Math.max(b.left, p.left), Math.min(b.bottom, p.bottom)];
+  return [[p.left, p.top, p.right, p.bottom], strip];
+}
+
+/** Makes the hovered icon's popup the visible part of the window next to the bar, or nothing. */
+async function shape() {
+  let rects = [];
+  if (hoverId && hoverEl) {
+    placePop();
+    rects = popRects();
+  }
+  const key = rects.join();
+  if (key === shapeKey) return;
+  await invoke('set_shape', { rects });
+  shapeKey = key;
+}
+
+/**
+ * Brings the window in line with the bar, the popups and the hover state. Passes never
+ * overlap: a change that arrives while one is waiting for the backend is handled by
+ * another pass afterwards, so a stale measurement can't shape the window last. Resolves
+ * once everything has settled.
  */
 function sync() {
   dirty = true;
@@ -222,7 +252,9 @@ function sync() {
     try {
       while (dirty) {
         dirty = false;
-        await (hoverId && hoverEl ? grow() : shrink());
+        if (!ready) continue;
+        await stage();
+        if (!dirty) await shape();
       }
     } finally {
       syncing = null;
@@ -237,6 +269,8 @@ function showPop(id, el) {
   hoverId = id;
   hoverEl = el;
   renderPop();
+  pop.hidden = false;
+  placePop(); // at once; the pass that follows makes it visible there
   sync();
 }
 
@@ -281,16 +315,20 @@ handle.addEventListener('mousedown', async (e) => {
 });
 
 document.addEventListener('contextmenu', (e) => e.preventDefault());
+// No native drag: an icon is an <img>, which the webview would otherwise let the user drag
+// out and drop on the desktop or into another app as a picture.
+document.addEventListener('dragstart', (e) => e.preventDefault());
 
 listen('snapshot', (e) => {
   live = true;
   providers = e.payload;
   renderList();
-  if (hoverId) {
-    renderPop();
-    sync();
-  }
+  if (hoverId) renderPop();
+  sync(); // a popup may have a new height
 });
+
+// The window rests at a new place, where the popup may have to open the other way.
+listen('moved', sync);
 
 listen('orientation', async (e) => {
   await hidePop();

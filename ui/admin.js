@@ -142,6 +142,9 @@ onEl.addEventListener('pointerup', endDrag);
 onEl.addEventListener('pointercancel', endDrag);
 
 document.addEventListener('contextmenu', (e) => e.preventDefault());
+// No native drag: an icon is an <img>, which the webview would otherwise let the user drag
+// out and drop on the desktop or into another app as a picture.
+document.addEventListener('dragstart', (e) => e.preventDefault());
 
 listen('snapshot', (e) => {
   if (busy) return; // set_agents answers with the newest list itself

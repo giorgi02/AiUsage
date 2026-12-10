@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod gate;
+mod net;
 mod providers;
 mod util;
 
@@ -49,12 +50,16 @@ fn apply_on_top(window: &WebviewWindow, on_top: bool) {
 
 #[derive(Default)]
 struct Ui {
-    expanded: bool,
     shown: bool,
-    /// Collapsed size in logical px, as measured by the page.
-    base: (f64, f64),
-    /// Collapsed top-left in physical px.
+    /// The popup's part of the window is visible.
+    open: bool,
+    /// The bar's top-left on screen in physical px. This is what the config stores.
     pos: Option<(i32, i32)>,
+    /// Where the bar sits inside the window, physical px: not (0, 0) when the window
+    /// extends to the left of the bar or above it.
+    off: (i32, i32),
+    /// The bar's rectangle inside the window, physical px: left, top, right, bottom.
+    bar: [i32; 4],
 }
 
 struct Shared {
@@ -387,8 +392,6 @@ fn run_update(app: AppHandle, id: String) {
     });
 }
 
-/// Moves and resizes in one step so the widget doesn't visibly jump when the popup
-/// opens towards the left.
 fn set_bounds(window: &WebviewWindow, x: i32, y: i32, w: u32, h: u32) {
     #[cfg(windows)]
     if let Ok(hwnd) = window.hwnd() {
@@ -398,11 +401,47 @@ fn set_bounds(window: &WebviewWindow, x: i32, y: i32, w: u32, h: u32) {
         }
         const SWP_NOZORDER: u32 = 0x0004;
         const SWP_NOACTIVATE: u32 = 0x0010;
+        // One call, so the window is never seen moved but not yet resized.
         unsafe { SetWindowPos(hwnd.0 as isize, 0, x, y, w as i32, h as i32, SWP_NOZORDER | SWP_NOACTIVATE) };
         return;
     }
     let _ = window.set_position(PhysicalPosition::new(x, y));
     let _ = window.set_size(PhysicalSize::new(w, h));
+}
+
+/// Makes these rectangles (window coordinates in physical px: left, top, right, bottom) the
+/// only part of the window that exists: the rest is neither drawn nor hit by the mouse.
+/// Unlike a move or resize this takes effect in one step and the page doesn't have to
+/// repaint, so nothing flickers. Windows only: elsewhere the whole window stays in place.
+fn set_region(window: &WebviewWindow, rects: &[[i32; 4]]) {
+    #[cfg(windows)]
+    if let Ok(hwnd) = window.hwnd() {
+        #[link(name = "gdi32")]
+        extern "system" {
+            fn CreateRectRgn(l: i32, t: i32, r: i32, b: i32) -> isize;
+            fn CombineRgn(dst: isize, a: isize, b: isize, mode: i32) -> i32;
+            fn DeleteObject(obj: isize) -> i32;
+        }
+        #[link(name = "user32")]
+        extern "system" {
+            fn SetWindowRgn(hwnd: isize, rgn: isize, redraw: i32) -> i32;
+        }
+        const RGN_OR: i32 = 2;
+        unsafe {
+            let all = CreateRectRgn(0, 0, 0, 0);
+            for r in rects {
+                let one = CreateRectRgn(r[0], r[1], r[2], r[3]);
+                CombineRgn(all, all, one, RGN_OR);
+                DeleteObject(one);
+            }
+            // The system owns the region from here on, unless the call failed.
+            if SetWindowRgn(hwnd.0 as isize, all, 1) == 0 {
+                DeleteObject(all);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (window, rects);
 }
 
 /// While the widget is just a column of rings, ask WebView2 to trim its memory.
@@ -465,50 +504,66 @@ fn default_pos(window: &WebviewWindow, w: f64, sf: f64) -> (i32, i32) {
     }
 }
 
-/// The page reports its collapsed size; the first call also places and shows the window.
-#[tauri::command]
-fn set_base(window: WebviewWindow, state: State<Shared>, w: f64, h: f64) {
-    let sf = scale(&window);
-    let (pos, expanded, first) = {
-        let mut ui = state.ui.lock().unwrap();
-        ui.base = (w, h);
-        if ui.pos.is_none() {
-            let saved = {
-                let cfg = state.cfg.lock().unwrap();
-                cfg.x.zip(cfg.y)
-            };
-            let saved = saved.filter(|&(x, y)| on_some_monitor(&window, x, y));
-            ui.pos = Some(saved.unwrap_or_else(|| default_pos(&window, w, sf)));
-        }
-        // A new size (e.g. after switching orientation) must not push the widget off-screen.
-        let (mut x, mut y) = ui.pos.unwrap();
-        if let Some(m) = monitor_at(&window, x, y) {
-            let wa = m.work_area();
-            x = x.min(wa.position.x + wa.size.width as i32 - px(w, sf) as i32).max(wa.position.x);
-            y = y.min(wa.position.y + wa.size.height as i32 - px(h, sf) as i32).max(wa.position.y);
-            ui.pos = Some((x, y));
-        }
-        let first = !ui.shown;
-        ui.shown = true;
-        (ui.pos.unwrap(), ui.expanded, first)
-    };
-    if !expanded {
-        set_bounds(&window, pos.0, pos.1, px(w, sf), px(h, sf));
-    }
-    if first {
-        let _ = window.show();
-        // Until the first hover the widget is only the icon bar: trim from the start.
-        set_memory_low(&window, true);
-    }
+/// Where the bar sits inside a `stage` window that extends to the left of it and/or above
+/// it: its offset, and its rectangle (left, top, right, bottom). Sizes in logical px,
+/// results in physical px. The page pins the bar to the window's right/bottom edge then.
+fn bar_in_stage(bar: (f64, f64), stage: (f64, f64), left: bool, up: bool, sf: f64) -> ((i32, i32), [i32; 4]) {
+    let off = (
+        if left { px(stage.0, sf) as i32 - px(bar.0, sf) as i32 } else { 0 },
+        if up { px(stage.1, sf) as i32 - px(bar.1, sf) as i32 } else { 0 },
+    );
+    let l = if left { px(stage.0, sf) as f64 - bar.0 * sf } else { 0.0 };
+    let t = if up { px(stage.1, sf) as f64 - bar.1 * sf } else { 0.0 };
+    (off, physical_rect([l / sf, t / sf, l / sf + bar.0, t / sf + bar.1], sf))
 }
 
-/// Which way should a `w`×`h` expansion grow: `(left, up)`. It grows left/up only
+/// A logical-px rectangle (left, top, right, bottom) as the physical pixels it touches.
+fn physical_rect(r: [f64; 4], sf: f64) -> [i32; 4] {
+    // The epsilon keeps an edge that lies on a pixel boundary from claiming one more pixel.
+    let (lo, hi) = (|v: f64| (v * sf + 1e-6).floor() as i32, |v: f64| (v * sf - 1e-6).ceil() as i32);
+    [lo(r[0]), lo(r[1]), hi(r[2]), hi(r[3])]
+}
+
+/// The bar's place on screen, clamped into its monitor's work area so that a new bar size
+/// (e.g. after switching orientation) can't leave it off-screen. The first call picks the
+/// saved position, or the default one.
+fn bar_pos(window: &WebviewWindow, state: &Shared, ui: &mut Ui, bar: (f64, f64), sf: f64) -> (i32, i32) {
+    let (mut x, mut y) = ui.pos.unwrap_or_else(|| {
+        let saved = {
+            let cfg = state.cfg.lock().unwrap();
+            cfg.x.zip(cfg.y)
+        };
+        let saved = saved.filter(|&(x, y)| on_some_monitor(window, x, y));
+        let pos = saved.unwrap_or_else(|| default_pos(window, bar.0, sf));
+        ui.pos = Some(pos);
+        pos
+    });
+    if let Some(m) = monitor_at(window, x, y) {
+        let wa = m.work_area();
+        x = x.min(wa.position.x + wa.size.width as i32 - px(bar.0, sf) as i32).max(wa.position.x);
+        y = y.min(wa.position.y + wa.size.height as i32 - px(bar.1, sf) as i32).max(wa.position.y);
+    }
+    (x, y)
+}
+
+/// What the page asks the window to hold, in logical px: the `bw`×`bh` bar, and `w`×`h`
+/// for the bar together with the largest popup.
+#[derive(Clone, Copy, Deserialize)]
+struct Stage {
+    bw: f64,
+    bh: f64,
+    w: f64,
+    h: f64,
+}
+
+/// Which way must the window extend from the bar: `(left, up)`. It extends left/up only
 /// when there isn't enough room on the right/below.
 #[tauri::command]
-fn plan_expand(window: WebviewWindow, state: State<Shared>, w: f64, h: f64) -> (bool, bool) {
+fn plan_stage(window: WebviewWindow, state: State<Shared>, stage: Stage) -> (bool, bool) {
+    let Stage { bw, bh, w, h } = stage;
     let sf = scale(&window);
-    let (x, y) = state.ui.lock().unwrap().pos.unwrap_or((0, 0));
-    match window.current_monitor().ok().flatten() {
+    let (x, y) = bar_pos(&window, &state, &mut state.ui.lock().unwrap(), (bw, bh), sf);
+    match monitor_at(&window, x, y) {
         Some(m) => {
             let wa = m.work_area();
             let left = x + px(w, sf) as i32 > wa.position.x + wa.size.width as i32;
@@ -519,30 +574,51 @@ fn plan_expand(window: WebviewWindow, state: State<Shared>, w: f64, h: f64) -> (
     }
 }
 
+/// Gives the window its size: room for the bar and the largest popup, extending from the
+/// bar the way `plan_stage` said. Only the bar is visible afterwards (`set_shape`
+/// adds the popup). The first call also places and shows the window.
 #[tauri::command]
-fn expand(window: WebviewWindow, state: State<Shared>, w: f64, h: f64, left: bool, up: bool) {
+fn set_stage(window: WebviewWindow, state: State<Shared>, stage: Stage, left: bool, up: bool) {
+    let Stage { bw, bh, w, h } = stage;
     let sf = scale(&window);
-    let (pos, base) = {
+    let (pos, off, bar, first) = {
         let mut ui = state.ui.lock().unwrap();
-        ui.expanded = true;
-        (ui.pos.unwrap_or((0, 0)), ui.base)
+        let pos = bar_pos(&window, &state, &mut ui, (bw, bh), sf);
+        let (off, bar) = bar_in_stage((bw, bh), (w, h), left, up, sf);
+        // Before the window moves: `on_moved` then reads this move as the bar staying put.
+        ui.pos = Some(pos);
+        ui.off = off;
+        ui.bar = bar;
+        let first = !ui.shown;
+        ui.shown = true;
+        (pos, off, bar, first)
     };
-    let x = if left { pos.0 + px(base.0, sf) as i32 - px(w, sf) as i32 } else { pos.0 };
-    let y = if up { pos.1 + px(base.1, sf) as i32 - px(h, sf) as i32 } else { pos.1 };
-    set_bounds(&window, x, y, px(w, sf), px(h, sf));
-    set_memory_low(&window, false);
+    set_bounds(&window, pos.0 - off.0, pos.1 - off.1, px(w, sf), px(h, sf));
+    set_region(&window, &[bar]);
+    if first {
+        let _ = window.show();
+        // Until the first hover the widget is only the icon bar: trim from the start.
+        set_memory_low(&window, true);
+    }
 }
 
+/// Makes these parts of the window visible next to the bar: the popup and the strip that
+/// joins it to the bar (logical px: left, top, right, bottom). None: only the bar.
 #[tauri::command]
-fn collapse(window: WebviewWindow, state: State<Shared>) {
+fn set_shape(window: WebviewWindow, state: State<Shared>, rects: Vec<[f64; 4]>) {
     let sf = scale(&window);
-    let (pos, base) = {
+    let (bar, toggled) = {
         let mut ui = state.ui.lock().unwrap();
-        ui.expanded = false;
-        (ui.pos.unwrap_or((0, 0)), ui.base)
+        let toggled = ui.open == rects.is_empty();
+        ui.open = !rects.is_empty();
+        (ui.bar, toggled)
     };
-    set_bounds(&window, pos.0, pos.1, px(base.0, sf), px(base.1, sf));
-    set_memory_low(&window, true);
+    let mut all = vec![bar];
+    all.extend(rects.iter().map(|&r| physical_rect(r, sf)));
+    set_region(&window, &all);
+    if toggled {
+        set_memory_low(&window, rects.is_empty());
+    }
 }
 
 #[tauri::command]
@@ -561,12 +637,14 @@ fn on_moved(app: &AppHandle, x: i32, y: i32) {
     let s = app.state::<Shared>();
     {
         let mut ui = s.ui.lock().unwrap();
-        // Only user moves count: not our own expand/collapse (a collapse lands back on
-        // `pos`), nor the (-32000, -32000) Windows reports for a minimized window.
-        if ui.expanded || !ui.shown || ui.pos == Some((x, y)) || x <= -32000 {
+        // The window may extend to the left of the bar and above it: the bar is what counts.
+        let pos = (x + ui.off.0, y + ui.off.1);
+        // Only user moves count: not our own `set_stage` (which leaves the bar on `pos`),
+        // nor the (-32000, -32000) Windows reports for a minimized window.
+        if !ui.shown || ui.pos == Some(pos) || x <= -32000 {
             return;
         }
-        ui.pos = Some((x, y));
+        ui.pos = Some(pos);
     }
     s.save_gen.fetch_add(1, Ordering::SeqCst);
     // A drag fires this many times a second: one thread waits for the window to rest.
@@ -585,6 +663,8 @@ fn on_moved(app: &AppHandle, x: i32, y: i32) {
         }
         // Cleared before `pos` is read, so a move from here on starts a new saver.
         s.saving.store(false, Ordering::SeqCst);
+        // The popup may have to open the other way at the new place: the page asks again.
+        let _ = app.emit("moved", ());
         let pos = s.ui.lock().unwrap().pos;
         let Some((x, y)) = pos else { return };
         {
@@ -656,7 +736,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
                     c.horizontal
                 };
                 s.save_cfg();
-                // The page re-lays itself out and reports the new size via set_base.
+                // The page re-lays itself out and reports the new size via set_stage.
                 let _ = app.emit("orientation", on);
                 let _ = horiz.set_checked(on);
             }
@@ -686,10 +766,9 @@ fn main() {
             set_agents,
             open_admin,
             run_update,
-            set_base,
-            plan_expand,
-            expand,
-            collapse,
+            plan_stage,
+            set_stage,
+            set_shape,
             get_horizontal,
             start_drag
         ])
@@ -733,6 +812,26 @@ fn main() {
 mod tests {
     use super::*;
     use providers::VersionInfo;
+
+    #[test]
+    fn bar_keeps_its_place_whichever_way_the_window_extends() {
+        // 125% display: a 177×46 bar in a 340×212 window is 221×58 in 425×265 physical px.
+        let (bar, stage, sf) = ((177.0, 46.0), (340.0, 212.0), 1.25);
+        assert_eq!(bar_in_stage(bar, stage, false, false, sf), ((0, 0), [0, 0, 222, 58]));
+        // Above and to the left: the bar is pinned to the window's bottom-right corner, and
+        // its rectangle covers the half pixels its edges land on.
+        assert_eq!(bar_in_stage(bar, stage, true, true, sf), ((204, 207), [203, 207, 425, 265]));
+        assert_eq!(bar_in_stage(bar, stage, false, true, sf), ((0, 207), [0, 207, 222, 265]));
+        // No popup to make room for: the window is the bar.
+        assert_eq!(bar_in_stage(bar, bar, true, true, 1.0), ((0, 0), [0, 0, 177, 46]));
+    }
+
+    #[test]
+    fn physical_rect_covers_every_pixel_the_rectangle_touches() {
+        assert_eq!(physical_rect([0.0, 54.0, 340.0, 211.0], 1.0), [0, 54, 340, 211]);
+        assert_eq!(physical_rect([0.0, 54.0, 340.0, 211.0], 1.25), [0, 67, 425, 264]);
+        assert_eq!(physical_rect([10.5, 0.3, 20.5, 9.7], 1.5), [15, 0, 31, 15]);
+    }
 
     #[test]
     fn version_check_error_shown_then_cleared() {

@@ -197,11 +197,7 @@ pub fn run_env(bin: &Path, args: &[&str], envs: &[(&str, &str)], timeout: Durati
 const OFFLINE_RETRIES: [u64; 3] = [5, 10, 10];
 
 pub fn http_get(url: &str, headers: &[(&str, &str)]) -> Result<(u16, String), String> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(20)))
-        .http_status_as_error(false)
-        .build()
-        .into();
+    let agent = crate::net::agent();
     let host = url.split('/').nth(2).unwrap_or(url);
     let mut waits = OFFLINE_RETRIES.iter();
     let mut resp = loop {
@@ -246,11 +242,7 @@ pub fn wait_online(host: &str) -> Result<(), String> {
 /// POSTs a JSON body once: no retries, since a request that reached the server may have
 /// changed something there (see [`wait_online`]).
 pub fn http_post(url: &str, json: &str, headers: &[(&str, &str)]) -> Result<(u16, String), String> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(20)))
-        .http_status_as_error(false)
-        .build()
-        .into();
+    let agent = crate::net::agent();
     let host = url.split('/').nth(2).unwrap_or(url);
     let mut req = agent.post(url).header("Content-Type", "application/json");
     for (k, v) in headers {

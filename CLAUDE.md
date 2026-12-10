@@ -15,7 +15,7 @@ npx tauri build --no-bundle   # release exe → src-tauri/target/release/aiusage
 npx tauri build               # NSIS installer
 npx tauri dev                 # dev run
 cargo clippy --release        # lint (src-tauri/); expected to be warning-free
-cargo test --release          # unit + offline integration tests (util.rs, gate.rs, providers.rs, main.rs; HTTP ones use a localhost fake server)
+cargo test --release          # unit + offline integration tests (util.rs, net.rs, gate.rs, providers.rs, main.rs; HTTP ones use a localhost fake server)
 cargo test --release iso      # single test by name
 cargo test --release live -- --ignored --nocapture   # call every real endpoint and CLI command with this machine's sign-ins; fails on whatever changed
 ```
@@ -49,26 +49,27 @@ A plain `cargo build --release` does **not** embed the frontend. Use `npx tauri 
   - `find_bin` results are cached and only re-resolved when the cached path stops existing.
   - A failed fetch keeps the previous groups and only sets `error`.
   - "Refresh now" (tray or popup) marks the shown agents `loading`; the popup's ⟳ spins until their fetch ends. A provider that has an error and a window whose reset has passed is drawn dimmed, because its "full" ring is a guess.
-- **`src-tauri/src/util.rs`**: CLI discovery (`find_bin` searches PATH plus each harness's default install directory), process runner with a timeout and no console window (a timeout kills the whole process tree via `kill_tree`; after the process exits, its output pipes get at most 2 s to close, since a process it left behind can hold them open forever), HTTP GET (ureq), and ISO-date and version parsing.
+- **`src-tauri/src/util.rs`**: CLI discovery (`find_bin` searches PATH plus each harness's default install directory), process runner with a timeout and no console window (a timeout kills the whole process tree via `kill_tree`; after the process exits, its output pipes get at most 2 s to close, since a process it left behind can hold them open forever), HTTP GET/POST (`http_get`, `http_post`; the agent comes from `net.rs`), and ISO-date and version parsing.
+- **`src-tauri/src/net.rs`**: the ureq agent every request uses (`net::agent()`, 20 s per request). It replaces ureq's resolver and TCP connector with Happy Eyeballs (RFC 8305), because ureq tries a host's addresses one by one in resolver order (IPv6 first), halving the remaining time for each and keeping only the first 16: with IPv6 announced but dead, a host with many AAAA records (registry.npmjs.org has 12) timed out before any IPv4 address was tried. `MixedResolver` alternates the families before the list is cut, and `RacingTcp` starts an attempt every 250 ms (at once after a failure), each on a short-lived thread, and keeps the first that connects. Don't build a ureq agent anywhere else, and don't "fix" a slow network by preferring one family. It uses `ureq::unversioned` (no semver promise), so an ureq upgrade may need this file adjusted; that shows as a compile error.
 - **`ui/`**: `index.html`, `style.css` and `app.js` (widget), `admin.*` (agents window), using `window.__TAURI__` (`withGlobalTauri`). Icons are `ui/icons/<provider id>.png` (64×64, transparent).
 
 ### Window geometry handshake (spans app.js ↔ main.rs)
 
-The window is exactly as large as the icon bar (`#col`, a column or, with `body.horiz`, a row). When the popup opens, it grows: beside the column, or below/above the row.
+The window (the "stage") is as large as the icon bar (`#col`, a column or, with `body.horiz`, a row) plus the tallest popup of all shown agents: beside the column, or below/above the row. Hovering never moves or resizes it. What changes is the window's **region** (`SetWindowRgn`): only the bar exists while collapsed (the rest is neither drawn nor hit by the mouse, so clicks reach the desktop), and a hover adds the popup's rectangle and the strip between it and the bar. Don't go back to growing the window on hover: after a move/resize the old picture stays at the window's top-left until the page repaints, so a bar pinned to the bottom or right edge (popup opening upwards/leftwards) visibly jumps for a frame or two, and with one height per popup that happened on every icon.
 
-1. The page measures `#col` and calls `set_base(w, h)` in logical px. The first call positions the window and shows it. Every call clamps the position into the monitor's work area, so a size change (e.g. switching orientation) can't push it off-screen.
-2. On hover, and again whenever the popup's size changes, `plan_expand(W, H)` returns `(left, up)`: whether the window must grow to the left / upwards to stay inside the work area. The page adds `body.left` / `body.up` so the bar stays in the same place on screen (in vertical mode `up` only happens when the popup is taller than the bar).
-3. `expand(W, H, left, up)` moves and resizes the window in one Win32 `SetWindowPos` call so it doesn't flicker. `collapse` restores the base size.
+1. The page measures the bar and every shown agent's popup (laid out in the hidden `#probe`; heights are cached per popup HTML) and calls `plan_stage({bw, bh, w, h})` in logical px, which returns `(left, up)`: whether the window must extend to the left of the bar / above it to stay inside the work area. The page adds `body.left` / `body.up`, which pin the bar to the window's right / bottom edge.
+2. `set_stage(stage, left, up)` moves and resizes the window in one Win32 `SetWindowPos` call and limits the region to the bar. The first call positions the window and shows it. Every call clamps the bar into the monitor's work area, so a size change (e.g. switching orientation) can't push it off-screen. This is the only step that can show for a frame, and it runs only when the bar or the tallest popup changes size, or when the popup must open the other way after a move.
+3. On hover the page positions `#pop` next to the icon and calls `set_shape(rects)` with the popup's rectangle and the joining strip; `set_shape([])` leaves only the bar. Leaving the visible shape fires `mouseleave`, which closes the popup.
 
-In `app.js` all of this goes through `sync()`, which runs one pass at a time (`grow()` or `shrink()`) and repeats while the hover state changed underneath it. Don't call `plan_expand` / `expand` / `collapse` from anywhere else: overlapping calls let a stale measurement resize the window last.
+In `app.js` all of this goes through `sync()`, which runs one pass at a time (`stage()`, then `shape()`) and repeats while something changed underneath it. Don't call `plan_stage` / `set_stage` / `set_shape` from anywhere else: overlapping calls let a stale measurement shape the window last.
 
-The backend stores the position in physical px and the sizes in logical px. The WebView2 memory target is LOW from the first show and while collapsed, NORMAL while expanded. Window moves caused by expand and collapse are ignored by the position saver (`on_moved`), which writes the config once the window has rested for 800 ms and only if the position really changed.
+The backend stores the **bar's** position in physical px (`Ui.pos`, the `x`/`y` of the config) and where the bar sits inside the window (`Ui.off`); the window's own origin is `pos - off`. The WebView2 memory target is LOW from the first show and while collapsed, NORMAL while a popup is visible. `on_moved` turns a window move into a bar position, ignores our own `set_stage` moves, writes the config once the window has rested for 800 ms (only if the position really changed) and then emits `moved`, on which the page plans again.
 
 Coupled constants: in `style.css`, `#pop { left }` must equal the `#col` width plus `GAP` from `app.js`, and the popup width must match `POP_W`.
 
 ## Testing the UI
 
-The page can be driven without the real mouse: start the exe with `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9333`, connect to the page target listed at `http://127.0.0.1:9333/json` and use `Input.dispatchMouseEvent` / `Runtime.evaluate` (top-level names such as `showPop`, `hidePop`, `expanded` are reachable). The virtual cursor is pinned to client coordinates, so when the window grows left/up re-aim it at the icon, or the page sees a `mouseleave`. Only one instance can run, so stop the installed widget first.
+The page can be driven without the real mouse: start the exe with `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9333`, connect to the page target listed at `http://127.0.0.1:9333/json` and use `Input.dispatchMouseEvent` / `Runtime.evaluate` (top-level names such as `showPop`, `hidePop`, `stageKey`, `shapeKey` are reachable; `await syncing` waits for the window to settle). Only one instance can run, so stop the installed widget first.
 
 The window is `alwaysOnBottom`, so it sits under other windows and OS-level synthetic hover tests can't reach it. To test hover with the real cursor:
 
@@ -77,4 +78,6 @@ The window is `alwaysOnBottom`, so it sits under other windows and OS-level synt
 3. Move the cursor into an icon in small steps. A single `SetCursorPos` jump often doesn't fire `mouseover`.
 4. Restore `"onTop": false` afterwards.
 
-The display scale here is 125%, so window rects are physical px = CSS px × 1.25.
+The display scale here is 125%, so window rects are physical px = CSS px × 1.25. The window rect is the whole stage, not the bar: the bar is at the rect's bottom and/or right edge when the popup opens upwards/leftwards.
+
+Flicker can't be judged by eye from a script. Capture the bar's screen rectangle in a tight loop (`Graphics.CopyFromScreen`, hash each frame) while CDP hovers one icon after another: with a static background the hash must not change.

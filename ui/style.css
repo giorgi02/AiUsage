@@ -88,7 +88,7 @@ body.horiz #list { flex-direction: row; }
 }
 
 /* ---- popup ---- */
-#pop {
+#pop, #probe {
   position: absolute;
   top: 0;
   left: 54px;
@@ -99,6 +99,8 @@ body.horiz #list { flex-direction: row; }
   border-radius: 12px;
 }
 body.left #pop { left: 0; }
+/* Never seen: popups are laid out in it to learn their height. */
+#probe { left: 0; visibility: hidden; }
 
 .ph { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
 .ph img { width: 18px; height: 18px; }
