@@ -444,6 +444,62 @@ fn set_region(window: &WebviewWindow, rects: &[[i32; 4]]) {
     let _ = (window, rects);
 }
 
+/// Keeps Windows from painting a title bar into the widget. The window is undecorated, but
+/// tao still gives it `WS_CAPTION` and writes its styles again whenever a window flag
+/// changes (show, hide, on top). A window with a region (`set_region`) loses its DWM frame,
+/// and Windows then paints a basic-theme caption (icon and title) over the top of the page.
+/// So the caption styles are dropped from every style change, not just once. That alone isn't
+/// enough: `WM_NCACTIVATE` (the window gaining or losing activation, e.g. on a click elsewhere
+/// or a screen lock) paints the caption even without `WS_CAPTION`, so it is passed on with
+/// lParam -1, which tells `DefWindowProc` not to repaint the non-client area. Call it on the
+/// window's own thread (setup).
+fn keep_frameless(window: &WebviewWindow) {
+    #[cfg(windows)]
+    if let Ok(hwnd) = window.hwnd() {
+        #[repr(C)]
+        struct StyleStruct {
+            _old: u32,
+            new: u32,
+        }
+        type SubclassProc = unsafe extern "system" fn(isize, u32, usize, isize, usize, usize) -> isize;
+        #[link(name = "comctl32")]
+        extern "system" {
+            fn SetWindowSubclass(hwnd: isize, proc_: SubclassProc, id: usize, data: usize) -> i32;
+            fn DefSubclassProc(hwnd: isize, msg: u32, wp: usize, lp: isize) -> isize;
+        }
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetWindowLongW(hwnd: isize, index: i32) -> i32;
+            fn SetWindowLongW(hwnd: isize, index: i32, value: i32) -> i32;
+            fn SetWindowPos(hwnd: isize, after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
+        }
+        const WM_STYLECHANGING: u32 = 0x007C;
+        const WM_NCACTIVATE: u32 = 0x0086;
+        const GWL_STYLE: i32 = -16;
+        const CAPTION: u32 = 0x00C0_0000 | 0x0008_0000; // WS_CAPTION | WS_SYSMENU
+        // SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
+        const REFRAME: u32 = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020;
+        unsafe extern "system" fn no_caption(hwnd: isize, msg: u32, wp: usize, lp: isize, _: usize, _: usize) -> isize {
+            if msg == WM_STYLECHANGING && wp as i32 == GWL_STYLE {
+                (*(lp as *mut StyleStruct)).new &= !CAPTION;
+            }
+            let lp = if msg == WM_NCACTIVATE { -1 } else { lp };
+            DefSubclassProc(hwnd, msg, wp, lp)
+        }
+        let h = hwnd.0 as isize;
+        unsafe {
+            SetWindowSubclass(h, no_caption, 0x4149_5553, 0);
+            let style = GetWindowLongW(h, GWL_STYLE) as u32;
+            if style & CAPTION != 0 {
+                SetWindowLongW(h, GWL_STYLE, (style & !CAPTION) as i32);
+                SetWindowPos(h, 0, 0, 0, 0, 0, REFRAME);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = window;
+}
+
 /// While the widget is just a column of rings, ask WebView2 to trim its memory.
 fn set_memory_low(window: &WebviewWindow, low: bool) {
     #[cfg(windows)]
@@ -775,8 +831,9 @@ fn main() {
         .setup(|app| {
             let cfg_path = app.path().app_config_dir()?.join("config.json");
             let cfg = load_cfg(&cfg_path);
-            if cfg.on_top {
-                if let Some(w) = app.get_webview_window("main") {
+            if let Some(w) = app.get_webview_window("main") {
+                keep_frameless(&w);
+                if cfg.on_top {
                     apply_on_top(&w, true);
                 }
             }
