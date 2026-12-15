@@ -907,7 +907,7 @@ pub fn run_update(id: &str) -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn ids(list: &[Provider]) -> Vec<(&str, bool)> {
@@ -1051,7 +1051,7 @@ mod tests {
 
     /// A one-shot HTTP server on localhost: answers one request with `status` and `body`,
     /// and its thread returns the request it got (head and body).
-    fn serve_once(status: &'static str, body: &'static str) -> (String, std::thread::JoinHandle<String>) {
+    pub(crate) fn serve_once(status: &'static str, body: &'static str) -> (String, std::thread::JoinHandle<String>) {
         use std::io::Read;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());

@@ -1,7 +1,6 @@
 {
   "name": "aiusage",
   "private": true,
-  "version": "0.1.0",
   "scripts": {
     "tauri": "tauri",
     "dev": "tauri dev",

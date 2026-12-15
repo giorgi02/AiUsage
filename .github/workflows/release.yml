@@ -1,0 +1,73 @@
+# Pushing a tag vX.Y.Z (X.Y.Z being the version in src-tauri/Cargo.toml) builds the installer,
+# signs it and publishes a GitHub release. Installed widgets find it through latest.json and
+# update themselves (src-tauri/src/selfupdate.rs).
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the tag against the version
+        id: version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' src-tauri/Cargo.toml | head -1)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME doesn't match version $version in src-tauri/Cargo.toml"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - run: npm ci
+
+      - name: Build the installer
+        run: npx tauri build
+
+      - name: Sign it and write the update manifest
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "::error::The TAURI_SIGNING_PRIVATE_KEY secret is not set"
+            exit 1
+          fi
+          exe="AiUsage_${VERSION}_x64-setup.exe"
+          mkdir dist
+          cp "src-tauri/target/release/bundle/nsis/AI Usage_${VERSION}_x64-setup.exe" "dist/$exe"
+          # The version goes into the signature, and the widget refuses an installer that
+          # was signed as another version than the manifest announces.
+          npx tauri signer sign --app-version "$VERSION" "dist/$exe"
+          node .github/latest-json.mjs "$VERSION" "dist/$exe" "$GITHUB_REPOSITORY" > dist/latest.json
+          cat dist/latest.json
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        # gh uploads the files to a draft and publishes it afterwards, so the release is
+        # never "latest" without its latest.json.
+        run: |
+          gh release create "$GITHUB_REF_NAME" "dist/AiUsage_${VERSION}_x64-setup.exe" dist/latest.json \
+            --title "AI Usage $VERSION" --generate-notes

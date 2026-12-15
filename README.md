@@ -25,6 +25,8 @@ Hover over an icon to see the exact percentages, the reset times, your plan and 
 
 Drag the `•••` handle to move the widget. Everything else is in the tray icon's menu: refresh, show or hide the widget, keep it on top, horizontal layout and start with the system.
 
+The first line of that menu shows the widget's version. The widget updates itself: it looks for a new release every few hours, installs it in the background and restarts. Untick *Update automatically* to stop that; *Check for updates* then installs a new version when you ask for it.
+
 *Manage agents…* in the same menu lets you choose which agents the widget shows and in what order.
 
 <p align="center">

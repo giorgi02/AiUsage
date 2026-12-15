@@ -197,16 +197,35 @@ pub fn run_env(bin: &Path, args: &[&str], envs: &[(&str, &str)], timeout: Durati
 const OFFLINE_RETRIES: [u64; 3] = [5, 10, 10];
 
 pub fn http_get(url: &str, headers: &[(&str, &str)]) -> Result<(u16, String), String> {
+    let mut resp = get(url, headers, None)?;
+    let status = resp.status().as_u16();
+    let body = resp.body_mut().read_to_string().map_err(|e| e.to_string())?;
+    Ok((status, body))
+}
+
+/// GETs a file of at most `max` bytes into memory. A download outlasts the usual request
+/// timeout on a slow line, so it gets its own.
+pub fn http_download(url: &str, max: u64, timeout: Duration) -> Result<(u16, Vec<u8>), String> {
+    let mut resp = get(url, &[], Some(timeout))?;
+    let status = resp.status().as_u16();
+    let body = resp.body_mut().with_config().limit(max).read_to_vec().map_err(|e| e.to_string())?;
+    Ok((status, body))
+}
+
+fn get(url: &str, headers: &[(&str, &str)], timeout: Option<Duration>) -> Result<ureq::http::Response<ureq::Body>, String> {
     let agent = crate::net::agent();
     let host = url.split('/').nth(2).unwrap_or(url);
     let mut waits = OFFLINE_RETRIES.iter();
-    let mut resp = loop {
+    loop {
         let mut req = agent.get(url);
         for (k, v) in headers {
             req = req.header(*k, *v);
         }
+        if timeout.is_some() {
+            req = req.config().timeout_global(timeout).build();
+        }
         match req.call() {
-            Ok(r) => break r,
+            Ok(r) => return Ok(r),
             // DNS failures arrive as `Io` ("No such host is known", os error 11001).
             Err(ureq::Error::Io(_) | ureq::Error::HostNotFound | ureq::Error::ConnectionFailed) => {
                 match waits.next() {
@@ -217,10 +236,7 @@ pub fn http_get(url: &str, headers: &[(&str, &str)]) -> Result<(u16, String), St
             Err(ureq::Error::Timeout(_)) => return Err(format!("{host} didn't answer in time; will retry.")),
             Err(e) => return Err(e.to_string()),
         }
-    };
-    let status = resp.status().as_u16();
-    let body = resp.body_mut().read_to_string().map_err(|e| e.to_string())?;
-    Ok((status, body))
+    }
 }
 
 /// Waits (as [`http_get`] does after a wake) until `host` resolves, i.e. the network is back.

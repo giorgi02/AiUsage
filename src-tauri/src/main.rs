@@ -3,13 +3,14 @@
 mod gate;
 mod net;
 mod providers;
+mod selfupdate;
 mod util;
 
 use providers::Provider;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
@@ -22,6 +23,14 @@ const VERSION_CHECK_EVERY: Duration = Duration::from_secs(3600);
 const IDLE_PAUSE_SECS: u64 = 10 * 60;
 /// How often to look for the user's return while paused (one cheap syscall).
 const IDLE_CHECK: Duration = Duration::from_secs(15);
+/// Seconds between looks for a newer version of the widget itself, and until the next look
+/// after one that failed.
+const SELF_CHECK_EVERY: i64 = 6 * 3600;
+const SELF_CHECK_RETRY: i64 = 15 * 60;
+/// An update that was started but didn't take (the same version is still on offer) is not
+/// started again on its own for this long, so a broken installer can't restart the widget
+/// in a loop.
+const SELF_INSTALL_RETRY: i64 = 24 * 3600;
 
 #[derive(Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -41,6 +50,12 @@ struct Config {
     /// installed ones.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     agents: Option<Vec<String>>,
+    /// Install new versions of the widget without asking. Missing: yes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_update: Option<bool>,
+    /// The version whose installer was last started, and when (Unix seconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    update_tried: Option<(String, i64)>,
 }
 
 fn apply_on_top(window: &WebviewWindow, on_top: bool) {
@@ -185,6 +200,9 @@ fn worker(app: AppHandle, rx: mpsc::Receiver<bool>) {
             }
             cycle(&app, versions, force, &mut gates);
             force = false;
+            if util::now() >= app.state::<SelfUpdate>().next.load(Ordering::Relaxed) {
+                check_self(&app, false);
+            }
         }
 
         let woken = if paused && hidden {
@@ -300,6 +318,70 @@ fn apply_version(p: &mut Provider, v: providers::VersionInfo) {
     }
     p.update_available = providers::update_available(p.latest.as_deref(), p.version.as_deref());
     p.version_error = v.error;
+}
+
+// ---------------------------------------------------------------- the widget's own updates
+
+struct SelfUpdate {
+    /// The tray menu's first line: the version and what the last check found.
+    status: MenuItem<tauri::Wry>,
+    /// A check (or download) is running.
+    busy: AtomicBool,
+    /// When the worker should check next (Unix seconds).
+    next: AtomicI64,
+}
+
+/// Looks for a newer version of the widget on its own thread and installs it. `manual` (the
+/// tray's "Check for updates"): even with automatic updates off.
+fn check_self(app: &AppHandle, manual: bool) {
+    if app.state::<SelfUpdate>().busy.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let st = app.state::<SelfUpdate>();
+        let say = |text: &str| {
+            let _ = st.status.set_text(format!("AI Usage {} — {text}", selfupdate::VERSION));
+        };
+        if manual {
+            say("checking…");
+        }
+        let result = self_update(&app, manual, &say);
+        let wait = if result.is_ok() { SELF_CHECK_EVERY } else { SELF_CHECK_RETRY };
+        st.next.store(util::now() + wait, Ordering::Relaxed);
+        say(&result.unwrap_or_else(|e| format!("update failed: {e}")));
+        st.busy.store(false, Ordering::SeqCst);
+    });
+}
+
+/// One check. Ok: what to show in the tray menu.
+fn self_update(app: &AppHandle, manual: bool, say: &dyn Fn(&str)) -> Result<String, String> {
+    let newer = selfupdate::latest()?.filter(|r| util::is_newer(&r.version, selfupdate::VERSION));
+    let Some(release) = newer else {
+        selfupdate::cleanup();
+        return Ok("up to date".into());
+    };
+    let available = format!("{} available", release.version);
+    if !selfupdate::installed() {
+        return Ok(available);
+    }
+    let s = app.state::<Shared>();
+    if !manual {
+        let c = s.cfg.lock().unwrap();
+        let now = util::now();
+        let tried = c.update_tried.as_ref().is_some_and(|(v, at)| *v == release.version && now - at < SELF_INSTALL_RETRY);
+        if c.auto_update == Some(false) || tried {
+            return Ok(available);
+        }
+    }
+    say(&format!("downloading {}…", release.version));
+    let installer = selfupdate::download(&release)?;
+    s.cfg.lock().unwrap().update_tried = Some((release.version.clone(), util::now()));
+    s.save_cfg();
+    selfupdate::install(&installer)?;
+    // The installer replaces the exe and starts the new one.
+    app.exit(0);
+    Ok(format!("installing {}…", release.version))
 }
 
 // ---------------------------------------------------------------- commands
@@ -747,12 +829,22 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let horizontal = app.state::<Shared>().cfg.lock().unwrap().horizontal;
     let horiz = CheckMenuItem::with_id(app, "horizontal", "Horizontal layout", true, horizontal, None::<&str>)?;
     let auto = CheckMenuItem::with_id(app, "autostart", "Start with system", true, auto_on, None::<&str>)?;
-    let sep = PredefinedMenuItem::separator(app)?;
+    let auto_update = app.state::<Shared>().cfg.lock().unwrap().auto_update != Some(false);
+    let auto_upd = CheckMenuItem::with_id(app, "auto_update", "Update automatically", true, auto_update, None::<&str>)?;
+    let check = MenuItem::with_id(app, "check_update", "Check for updates", true, None::<&str>)?;
+    let title = format!("AI Usage {}", selfupdate::VERSION);
+    let status = MenuItem::with_id(app, "status", &title, false, None::<&str>)?;
+    let (sep, sep2, sep3) =
+        (PredefinedMenuItem::separator(app)?, PredefinedMenuItem::separator(app)?, PredefinedMenuItem::separator(app)?);
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&manage, &refresh, &show, &top, &horiz, &auto, &sep, &quit])?;
+    let menu = Menu::with_items(
+        app,
+        &[&status, &sep, &manage, &refresh, &show, &top, &horiz, &auto, &sep2, &auto_upd, &check, &sep3, &quit],
+    )?;
+    app.manage(SelfUpdate { status, busy: AtomicBool::new(false), next: AtomicI64::new(0) });
 
     let mut tray = TrayIconBuilder::with_id("tray")
-        .tooltip("AI Usage")
+        .tooltip(&title)
         .menu(&menu)
         .show_menu_on_left_click(true)
         .on_menu_event(move |app, ev| match ev.id().as_ref() {
@@ -802,6 +894,18 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
                 let _ = if on { al.disable() } else { al.enable() };
                 let _ = auto.set_checked(al.is_enabled().unwrap_or(!on));
             }
+            "auto_update" => {
+                let s = app.state::<Shared>();
+                let on = {
+                    let mut c = s.cfg.lock().unwrap();
+                    let on = c.auto_update == Some(false);
+                    c.auto_update = Some(on);
+                    on
+                };
+                s.save_cfg();
+                let _ = auto_upd.set_checked(on);
+            }
+            "check_update" => check_self(app, true),
             "quit" => app.exit(0),
             _ => {}
         });

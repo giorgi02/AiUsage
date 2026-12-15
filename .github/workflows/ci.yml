@@ -1,0 +1,46 @@
+# Every push to main and every pull request: lint, test and build the installer, which is
+# kept as a build artifact. Releases are made by release.yml.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - run: npm ci
+
+      - name: Lint
+        working-directory: src-tauri
+        run: cargo clippy --release -- -D warnings
+
+      - name: Test
+        working-directory: src-tauri
+        run: cargo test --release
+
+      - name: Build the installer
+        run: npx tauri build
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer
+          path: src-tauri/target/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error
