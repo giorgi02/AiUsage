@@ -1,36 +1,38 @@
 # AI Usage widget
 
-A small desktop widget that shows the remaining usage limits of Claude Code, Codex, Grok and Antigravity (`agy`).
-Each icon has two rings: the outer ring is the 5-hour limit and the inner ring is the weekly limit (Grok has a single weekly pool, so it gets one ring).
-Hover over an icon to see the details, the reset times and an update button when a newer CLI version is out.
+A small desktop widget that shows how much of your usage limits is left in Claude Code, Codex, Antigravity and Grok.
 
-Built with Tauri 2 (Rust and plain HTML/CSS/JS, no bundler).
+<p align="center">
+  <img src="docs/screenshots/widget.png" alt="The widget: one icon per agent, each with its limit rings" width="360">
+</p>
 
-## Data sources
+## Reading the rings
 
-| Harness | Limits | Version check | Update |
-|---|---|---|---|
-| Claude Code | `GET api.anthropic.com/api/oauth/usage`, called with the local token from `~/.claude/.credentials.json` (macOS: Keychain) | npm dist-tag (`autoUpdatesChannel`) | `claude update` |
-| Codex | `GET chatgpt.com/backend-api/wham/usage`, called with the local token from `~/.codex/auth.json`; falls back to `codex app-server` JSON-RPC `account/rateLimits/read` | npm `@openai/codex` | `codex update` |
-| Antigravity | `agy usage --json` | none available | `agy update` |
-| Grok | `GET cli-chat-proxy.grok.com/v1/billing?format=credits`, called with the local token from `~/.grok/auth.json` | `grok update --check --json` | `grok update` |
+- The **outer ring** is the 5-hour limit and the **inner ring** is the weekly limit. A full ring means nothing has been used.
+- Green means 50% or more is left, orange 20–50%, red less than 20%.
+- The white mark shows how much of the period's time is left. A ring that reaches past it will last until the reset.
+- A dot on an icon means a newer CLI version is available.
 
-Limits refresh every 3 minutes, or less often for a harness that isn't being used. Version checks run every hour, and both run immediately when you press ⟳ or choose *Refresh now* in the tray menu. Nothing is fetched while the widget is hidden or the computer is idle.
+## Details
 
-## Build
+Hover over an icon to see the exact percentages, the reset times, your plan and the CLI version. From there you can also refresh the numbers (⟳) or update the CLI.
 
-Requirements: Rust (rustup), Node.js and, on Windows, the MSVC Build Tools.
+<p align="center">
+  <img src="docs/screenshots/popup.png" alt="Popup with Codex's 5-hour and weekly limits and their reset times" width="340">
+</p>
 
-```sh
-npm install
-npx tauri dev                  # run in development
-npx tauri build --no-bundle    # → src-tauri/target/release/aiusage.exe
-npx tauri build                # NSIS installer
-```
+## Settings
 
-## Usage
+Drag the `•••` handle to move the widget. Everything else is in the tray icon's menu: refresh, show or hide the widget, keep it on top, horizontal layout and start with the system.
 
-- Drag the `•••` handle to move the widget. Its position is saved.
-- The tray menu has *Refresh now*, *Show widget*, *Keep on top*, *Horizontal layout*, *Start with system* and *Quit*.
-- Settings are stored in `%APPDATA%\dev.aiusage.widget\config.json` (`refreshSecs`, min 60).
-- Provider icons are in `ui/icons/*.png` (64×64, transparent).
+*Manage agents…* in the same menu lets you choose which agents the widget shows and in what order.
+
+<p align="center">
+  <img src="docs/screenshots/agents.png" alt="Agents window for choosing and ordering the agents the widget shows" width="360">
+</p>
+
+## Installation
+
+Download the installer from the [Releases](https://github.com/giorgi02/AiUsage/releases) page and run it. You need Windows 10 or 11 and at least one of the CLIs installed and signed in. The widget uses those sign-ins, so there is nothing else to set up.
+
+Limits refresh every 3 minutes. Checking them never sends a prompt to a model, so it doesn't use them up.
