@@ -572,7 +572,9 @@ fn set_bounds(window: &WebviewWindow, x: i32, y: i32, w: u32, h: u32) {
 /// Makes these rectangles (window coordinates in physical px: left, top, right, bottom) the
 /// only part of the window that exists: the rest is neither drawn nor hit by the mouse.
 /// Unlike a move or resize this takes effect in one step and the page doesn't have to
-/// repaint, so nothing flickers. Windows only: elsewhere the whole window stays in place.
+/// repaint, so nothing flickers. On Linux only the mouse is limited (GTK's input shape, on
+/// X11 and Wayland): the rest of the window is transparent anyway, since the page draws
+/// nothing there. macOS has no such thing yet: there the whole window catches clicks.
 fn set_region(window: &WebviewWindow, rects: &[[i32; 4]]) {
     #[cfg(windows)]
     if let Ok(hwnd) = window.hwnd() {
@@ -600,7 +602,28 @@ fn set_region(window: &WebviewWindow, rects: &[[i32; 4]]) {
             }
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        // GTK may only be touched on its own thread; commands run elsewhere.
+        let (w, rects) = (window.clone(), rects.to_vec());
+        let _ = window.run_on_main_thread(move || {
+            use gtk::prelude::WidgetExt;
+            let Ok(gw) = w.gtk_window() else { return };
+            // GTK counts in its own (integer-scaled) px; keep every edge pixel of the rects.
+            let sf = gw.scale_factor().max(1);
+            let floor = |v: i32| v.div_euclid(sf);
+            let ceil = |v: i32| -((-v).div_euclid(sf));
+            let parts: Vec<_> = rects
+                .iter()
+                .map(|r| {
+                    let (l, t) = (floor(r[0]), floor(r[1]));
+                    gtk::cairo::RectangleInt::new(l, t, ceil(r[2]) - l, ceil(r[3]) - t)
+                })
+                .collect();
+            gw.input_shape_combine_region(Some(&gtk::cairo::Region::create_rectangles(&parts)));
+        });
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     let _ = (window, rects);
 }
 

@@ -21,6 +21,7 @@ dependencies = [
 name = "aiusage"
 version = "0.3.2"
 dependencies = [
+ "gtk",
  "minisign-verify",
  "serde",
  "serde_json",
