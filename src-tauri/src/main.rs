@@ -432,7 +432,8 @@ fn show_admin(app: &AppHandle) {
     }
     let mut b = tauri::WebviewWindowBuilder::new(app, "admin", tauri::WebviewUrl::App("admin.html".into()))
         .title("AI Usage — Manage")
-        .inner_size(400.0, 770.0)
+        // Fits the agent lists with the settings folded; unfolded, the page scrolls.
+        .inner_size(400.0, 600.0)
         .resizable(false)
         .maximizable(false)
         .center()

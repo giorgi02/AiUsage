@@ -149,12 +149,41 @@ document.addEventListener('dragstart', (e) => e.preventDefault());
 // ---- the widget's switches (show, on top, layout, self-updates)
 
 const switches = [...document.querySelectorAll('#settings .sw')];
+const fold = document.getElementById('fold');
+const foldHead = document.getElementById('foldHead');
+const foldBody = document.getElementById('foldBody');
+const foldSum = document.getElementById('foldSum');
+
+// Folded by default; the choice is kept for the next time the window opens.
+function setOpen(open) {
+  fold.classList.toggle('open', open);
+  foldHead.setAttribute('aria-expanded', open);
+  foldBody.inert = !open;
+  try { localStorage.setItem('settingsOpen', open ? '1' : ''); } catch {}
+}
+setOpen(!!localStorage.getItem('settingsOpen'));
+
+foldHead.addEventListener('click', () => setOpen(!fold.classList.contains('open')));
+// Once unfolded, bring the switches into view if the window is too short for them.
+foldBody.addEventListener('transitionend', (e) => {
+  if (e.target === foldBody && fold.classList.contains('open')) fold.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+});
 
 function showSettings(s) {
   for (const sw of switches) {
     sw.checked = !!s[sw.dataset.key];
     sw.disabled = false;
   }
+  // The folded header tells what is set without opening it.
+  const bits = [
+    s.visible ? 'Shown' : 'Hidden',
+    s.onTop ? 'On top' : 'On the desktop',
+    s.horizontal ? 'Horizontal' : 'Vertical',
+    s.autostart && 'Starts with Windows',
+    s.autoUpdate && 'Auto-update',
+  ].filter(Boolean);
+  foldSum.textContent = bits.join(' · ');
+  foldSum.classList.toggle('warn', !s.visible);
 }
 
 document.getElementById('settings').addEventListener('change', async (e) => {
@@ -171,7 +200,7 @@ document.getElementById('settings').addEventListener('change', async (e) => {
 
 invoke('get_settings').then((s) => {
   showSettings(s);
-  requestAnimationFrame(() => requestAnimationFrame(() => document.getElementById('settings').classList.add('ready')));
+  requestAnimationFrame(() => requestAnimationFrame(() => fold.classList.add('ready')));
 });
 
 listen('snapshot', (e) => {
