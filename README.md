@@ -3,10 +3,14 @@
 A small desktop widget that shows how much of your usage limits is left in Claude Code, Codex, Antigravity and Grok.
 
 <p align="center">
-  <img src="docs/screenshots/widget.png" alt="The widget: one icon per agent, each with its limit rings" width="360">
+  <img src="docs/screenshots/demo.gif" alt="Hovering over each agent's icon opens a popup with its limits and reset times" width="395">
 </p>
 
 ## Reading the rings
+
+<p align="center">
+  <img src="docs/screenshots/widget.png" alt="The widget: one icon per agent, each with its limit rings" width="360">
+</p>
 
 - The **outer ring** is the 5-hour limit and the **inner ring** is the weekly limit. A full ring means nothing has been used.
 - Green means 50% or more is left, orange 20–50%, red less than 20%.
