@@ -98,6 +98,19 @@ jobs:
       - name: Build the packages
         run: npx tauri build --bundles ${{ matrix.bundles }}
 
+      # Starts the widget on a virtual X server, with a fake `claude` so it has a popup to
+      # make room for, and checks that only the icon bar takes the mouse (GTK input shape).
+      - name: Run the widget under X
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y xvfb python3-xlib
+          mkdir -p "$RUNNER_TEMP/bin" "$RUNNER_TEMP/home"
+          printf '#!/bin/sh\necho 1.0.0\n' > "$RUNNER_TEMP/bin/claude"
+          chmod +x "$RUNNER_TEMP/bin/claude"
+          PATH="$RUNNER_TEMP/bin:$PATH" HOME="$RUNNER_TEMP/home" \
+            dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24" \
+            python3 .github/linux-smoke.py src-tauri/target/release/aiusage
+
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.name }}

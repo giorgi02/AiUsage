@@ -999,6 +999,13 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
 }
 
 fn main() {
+    // On Wayland an app can't place its own window or keep it below the others, and the
+    // widget has to do both (its saved position, `alwaysOnBottom`). XWayland can, so run as
+    // an X11 client unless the user chose a GDK backend. Before GTK starts, on one thread.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("GDK_BACKEND").is_none() {
+        std::env::set_var("GDK_BACKEND", "x11");
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| show_admin(app)))
         .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, None))

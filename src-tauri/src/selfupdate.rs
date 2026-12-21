@@ -3,7 +3,9 @@
 //! Every release carries `latest.json` (written by `.github/workflows/release.yml`, in the
 //! format of Tauri's updater): the version, and per platform the installer's URL and its
 //! minisign signature. A newer version is downloaded, checked against [`PUBKEY`] and
-//! installed by running the NSIS installer silently, which starts the widget again.
+//! installed: on Windows by running the NSIS installer silently, which starts the widget
+//! again; on Linux by putting the new AppImage in place of the running one and starting it.
+//! A `.deb` install belongs to the package manager and only reports a new version.
 //!
 //! Done by hand instead of with `tauri-plugin-updater`, which would bring in a second HTTP
 //! stack (reqwest) next to the one in `net.rs`.
@@ -22,7 +24,8 @@ const MANIFEST: &str = "https://github.com/giorgi02/AiUsage/releases/latest/down
 /// changing the key cuts every installed widget off from updates.
 const PUBKEY: &str = "RWTmje18kxYxRm2QGfFD616hp3S9uJZvlnSlTKUOqAVnggK6ynelX5nU";
 
-const MAX_INSTALLER: u64 = 64 << 20;
+/// The largest installer accepted. An AppImage carries WebKitGTK and its libraries.
+const MAX_INSTALLER: u64 = if cfg!(target_os = "linux") { 256 << 20 } else { 64 << 20 };
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 
 #[derive(Debug, PartialEq)]
@@ -113,11 +116,23 @@ fn base64(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Can this copy update itself? Only one put in place by the installer (which leaves its
-/// uninstaller next to the exe): not a dev build or an exe run from the build folder.
+/// Can this copy update itself? On Windows only one put in place by the installer (which
+/// leaves its uninstaller next to the exe), on Linux only an AppImage: not a dev build, an
+/// exe run from the build folder or a `.deb` install.
 pub fn installed() -> bool {
-    cfg!(all(windows, not(debug_assertions)))
-        && std::env::current_exe().is_ok_and(|p| p.with_file_name("uninstall.exe").exists())
+    if cfg!(debug_assertions) {
+        return false;
+    }
+    if cfg!(windows) {
+        return std::env::current_exe().is_ok_and(|p| p.with_file_name("uninstall.exe").exists());
+    }
+    cfg!(target_os = "linux") && appimage().is_some()
+}
+
+/// The AppImage file this copy runs from. Its runtime names it in `APPIMAGE`; the exe itself
+/// sits in a temporary mount.
+fn appimage() -> Option<std::path::PathBuf> {
+    std::env::var_os("APPIMAGE").map(std::path::PathBuf::from).filter(|p| p.is_file())
 }
 
 fn temp_dir() -> std::path::PathBuf {
@@ -130,8 +145,13 @@ pub fn cleanup() {
 }
 
 /// Starts the installer. It closes the running widget if it is still there, replaces it and
-/// starts the new one, so the caller should exit right away.
+/// starts the new one, so the caller should exit right away. On Linux the new AppImage
+/// replaces the running one here and starts once this process has exited.
 pub fn install(installer: &[u8]) -> Result<(), String> {
+    if let Some(path) = appimage().filter(|_| cfg!(target_os = "linux")) {
+        replace_file(&path, installer)?;
+        return start_when_gone(&path);
+    }
     let dir = temp_dir();
     let path = dir.join("AiUsage-setup.exe");
     std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, installer)).map_err(|e| e.to_string())?;
@@ -144,6 +164,37 @@ pub fn install(installer: &[u8]) -> Result<(), String> {
         .spawn()
         .map(|_| ())
         .map_err(|e| format!("Couldn't start the installer: {e}"))
+}
+
+/// Puts `data` in place of the file at `path` in one step (a rename), keeping its
+/// permissions, so the file is never seen half written. A running AppImage can be replaced
+/// this way: the old copy keeps running from the file it opened.
+fn replace_file(path: &std::path::Path, data: &[u8]) -> Result<(), String> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".aiusage-update");
+    let tmp = std::path::PathBuf::from(tmp);
+    let result = std::fs::write(&tmp, data)
+        .and_then(|_| std::fs::set_permissions(&tmp, std::fs::metadata(path)?.permissions()))
+        .and_then(|_| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result.map_err(|e| format!("Couldn't replace {}: {e}", path.display()))
+}
+
+/// Starts the widget at `path` once this process has exited. Started any sooner, the new copy
+/// would find this one still holding the single-instance lock and quit at once.
+fn start_when_gone(path: &std::path::Path) -> Result<(), String> {
+    std::process::Command::new("/bin/sh")
+        .args(["-c", r#"while kill -0 "$1" 2>/dev/null; do sleep 0.2; done; exec "$2""#, "sh"])
+        .arg(std::process::id().to_string())
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Couldn't start the new version: {e}"))
 }
 
 #[cfg(test)]
@@ -239,6 +290,29 @@ mod tests {
         let (base, server) = serve_once("404 Not Found", "");
         assert_eq!(download(&release(base, "9.9.9")), Err("Download returned HTTP 404".into()));
         server.join().unwrap();
+    }
+
+    #[test]
+    fn replaced_file_gets_new_content_and_keeps_its_permissions() {
+        let dir = std::env::temp_dir().join(format!("aiusage-replace-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("AI_Usage.AppImage");
+        std::fs::write(&path, b"old").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let before = std::fs::metadata(&path).unwrap().permissions();
+        assert_eq!(replace_file(&path, b"new version"), Ok(()));
+        assert_eq!(std::fs::read(&path).unwrap(), b"new version");
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions(), before);
+        // Nothing left beside it.
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        // A file that isn't there: an error, and still nothing left behind.
+        assert!(replace_file(&dir.join("missing"), b"x").is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The real manifest: reachable, and whatever release it announces downloads and carries

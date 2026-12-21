@@ -1,6 +1,7 @@
-# Pushing a tag vX.Y.Z (X.Y.Z being the version in src-tauri/Cargo.toml) builds the installer,
-# signs it and publishes a GitHub release. Installed widgets find it through latest.json and
-# update themselves (src-tauri/src/selfupdate.rs).
+# Pushing a tag vX.Y.Z (X.Y.Z being the version in src-tauri/Cargo.toml) builds the Windows
+# installer and the Linux AppImage and .deb, signs the installer and the AppImage and
+# publishes a GitHub release. Installed widgets find it through latest.json and update
+# themselves (src-tauri/src/selfupdate.rs).
 name: Release
 
 on:
@@ -11,11 +12,10 @@ permissions:
   contents: write
 
 jobs:
-  windows:
-    runs-on: windows-latest
-    defaults:
-      run:
-        shell: bash
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v7
 
@@ -28,6 +28,15 @@ jobs:
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  windows:
+    needs: version
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
 
       - uses: actions/setup-node@v7
         with:
@@ -43,9 +52,9 @@ jobs:
       - name: Build the installer
         run: npx tauri build
 
-      - name: Sign it and write the update manifest
+      - name: Sign it
         env:
-          VERSION: ${{ steps.version.outputs.version }}
+          VERSION: ${{ needs.version.outputs.version }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
@@ -59,15 +68,92 @@ jobs:
           # The version goes into the signature, and the widget refuses an installer that
           # was signed as another version than the manifest announces.
           npx tauri signer sign --app-version "$VERSION" "dist/$exe"
-          node .github/latest-json.mjs "$VERSION" "dist/$exe" "$GITHUB_REPOSITORY" > dist/latest.json
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: dist/
+          if-no-files-found: error
+
+  # The oldest supported runner, so the AppImage runs on older glibc too.
+  linux:
+    needs: version
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install the Linux libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev patchelf
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - run: npm ci
+
+      - name: Build the AppImage and the .deb
+        run: npx tauri build --bundles deb,appimage
+
+      # Only the AppImage updates itself; a .deb install is left to the package manager.
+      - name: Sign the AppImage
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "::error::The TAURI_SIGNING_PRIVATE_KEY secret is not set"
+            exit 1
+          fi
+          mkdir dist
+          bundle=src-tauri/target/release/bundle
+          cp "$bundle/appimage/AI Usage_${VERSION}_amd64.AppImage" "dist/AiUsage_${VERSION}_amd64.AppImage"
+          cp "$bundle/deb/AI Usage_${VERSION}_amd64.deb" "dist/AiUsage_${VERSION}_amd64.deb"
+          npx tauri signer sign --app-version "$VERSION" "dist/AiUsage_${VERSION}_amd64.AppImage"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: [version, windows, linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Write the update manifest
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          node .github/latest-json.mjs "$VERSION" "$GITHUB_REPOSITORY" \
+            "windows-x86_64=dist/AiUsage_${VERSION}_x64-setup.exe" \
+            "linux-x86_64=dist/AiUsage_${VERSION}_amd64.AppImage" > dist/latest.json
           cat dist/latest.json
 
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.version.outputs.version }}
+          VERSION: ${{ needs.version.outputs.version }}
         # gh uploads the files to a draft and publishes it afterwards, so the release is
         # never "latest" without its latest.json.
         run: |
-          gh release create "$GITHUB_REF_NAME" "dist/AiUsage_${VERSION}_x64-setup.exe" dist/latest.json \
+          gh release create "$GITHUB_REF_NAME" \
+            "dist/AiUsage_${VERSION}_x64-setup.exe" \
+            "dist/AiUsage_${VERSION}_amd64.AppImage" \
+            "dist/AiUsage_${VERSION}_amd64.deb" \
+            dist/latest.json \
             --title "AI Usage $VERSION" --generate-notes
