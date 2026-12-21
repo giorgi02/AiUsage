@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::image::Image;
-use tauri::menu::{CheckMenuItem, IconMenuItem, Menu, PredefinedMenuItem};
+use tauri::menu::{IconMenuItem, Menu, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State, Theme, WebviewWindow, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
@@ -432,7 +432,7 @@ fn show_admin(app: &AppHandle) {
     }
     let mut b = tauri::WebviewWindowBuilder::new(app, "admin", tauri::WebviewUrl::App("admin.html".into()))
         .title("AI Usage — Manage")
-        .inner_size(400.0, 760.0)
+        .inner_size(400.0, 770.0)
         .resizable(false)
         .maximizable(false)
         .center()
@@ -459,20 +459,24 @@ struct Settings {
     on_top: bool,
     horizontal: bool,
     auto_update: bool,
+    /// Started at sign-in (the autostart plugin's entry, not our config).
+    autostart: bool,
 }
 
 #[tauri::command]
-fn get_settings(state: State<Shared>) -> Settings {
-    settings_of(&state)
+fn get_settings(app: AppHandle) -> Settings {
+    settings_of(&app)
 }
 
-fn settings_of(s: &Shared) -> Settings {
+fn settings_of(app: &AppHandle) -> Settings {
+    let s = app.state::<Shared>();
     let c = s.cfg.lock().unwrap();
     Settings {
         visible: !s.hidden.load(Ordering::Relaxed),
         on_top: c.on_top,
         horizontal: c.horizontal,
         auto_update: c.auto_update != Some(false),
+        autostart: app.autolaunch().is_enabled().unwrap_or(false),
     }
 }
 
@@ -498,9 +502,13 @@ fn set_setting(app: AppHandle, state: State<Shared>, key: String, on: bool) -> S
             state.cfg.lock().unwrap().auto_update = Some(on);
             state.save_cfg();
         }
+        "autostart" => {
+            let al = app.autolaunch();
+            let _ = if on { al.enable() } else { al.disable() };
+        }
         _ => {}
     }
-    settings_of(&state)
+    settings_of(&app)
 }
 
 /// Shows or hides the widget. The worker rests while it's hidden and catches up when it's
@@ -924,8 +932,8 @@ fn app_menu_icon() -> Option<Image<'static>> {
 }
 
 /// The tray menu: the version line, the agents window (which also holds the widget's
-/// switches), refresh, autostart, the widget's own update check and quit. Every item that
-/// isn't a checkbox has an icon.
+/// switches, autostart included), refresh, the widget's own update check and quit, each
+/// with an icon.
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let theme = system_theme(app);
     let item = |id: &str, text: &str, icon: menuicons::Icon| {
@@ -935,13 +943,11 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let refresh = item("refresh", "Refresh now", menuicons::REFRESH)?;
     let check = item("check_update", "Check for updates", menuicons::UPDATE)?;
     let quit = item("quit", "Quit", menuicons::QUIT)?;
-    let auto_on = app.autolaunch().is_enabled().unwrap_or(false);
-    let auto = CheckMenuItem::with_id(app, "autostart", "Start with system", true, auto_on, None::<&str>)?;
     let title = format!("AI Usage {}", selfupdate::VERSION);
     let status = IconMenuItem::with_id(app, "status", &title, false, app_menu_icon(), None::<&str>)?;
     let (sep, sep2, sep3) =
         (PredefinedMenuItem::separator(app)?, PredefinedMenuItem::separator(app)?, PredefinedMenuItem::separator(app)?);
-    let menu = Menu::with_items(app, &[&status, &sep, &manage, &refresh, &auto, &sep2, &check, &sep3, &quit])?;
+    let menu = Menu::with_items(app, &[&status, &sep, &manage, &refresh, &sep2, &check, &sep3, &quit])?;
     app.manage(SelfUpdate { status, busy: AtomicBool::new(false), next: AtomicI64::new(0) });
     app.manage(TrayIcons(vec![
         (manage, menuicons::MANAGE),
@@ -957,12 +963,6 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         .on_menu_event(move |app, ev| match ev.id().as_ref() {
             "refresh" => refresh_all(app),
             "manage" => show_admin(app),
-            "autostart" => {
-                let al = app.autolaunch();
-                let on = al.is_enabled().unwrap_or(false);
-                let _ = if on { al.disable() } else { al.enable() };
-                let _ = auto.set_checked(al.is_enabled().unwrap_or(!on));
-            }
             "check_update" => check_self(app, true),
             "quit" => app.exit(0),
             _ => {}

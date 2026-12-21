@@ -1,6 +1,6 @@
 [package]
 name = "aiusage"
-version = "0.3.0"
+version = "0.3.1"
 description = "Desktop widget showing AI coding CLI usage limits"
 edition = "2021"
 
