@@ -38,3 +38,7 @@ The first line of that menu shows the widget's version. The widget updates itsel
 Download the installer from the [Releases](https://github.com/giorgi02/AiUsage/releases) page and run it. You need Windows 10 or 11 and at least one of the CLIs installed and signed in. The widget uses those sign-ins, so there is nothing else to set up.
 
 Limits refresh every 3 minutes. Checking them never sends a prompt to a model, so it doesn't use them up.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

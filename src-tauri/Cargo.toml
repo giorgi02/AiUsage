@@ -2,6 +2,7 @@
 name = "aiusage"
 version = "0.3.2"
 description = "Desktop widget showing AI coding CLI usage limits"
+license = "MIT"
 edition = "2021"
 
 [build-dependencies]
