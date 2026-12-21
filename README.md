@@ -1,18 +1,14 @@
 # AI Usage widget
 
-A small desktop widget that shows how much of your usage limits is left in Claude Code, Codex, Antigravity and Grok.
-
-<p align="center">
-  <img src="docs/screenshots/demo.gif" alt="Hovering over each agent's icon opens a popup with its limits and reset times" width="395">
-</p>
-
-## Reading the rings
+A small desktop widget that shows how much is left of your usage limits in Claude Code, Codex, Antigravity and Grok.
 
 <p align="center">
   <img src="docs/screenshots/widget.png" alt="The widget: one icon per agent, each with its limit rings" width="360">
 </p>
 
-- The **outer ring** is the 5-hour limit and the **inner ring** is the weekly limit. A full ring means nothing has been used.
+## Reading the rings
+
+- The **outer ring** is the 5-hour limit and the **inner ring** is the weekly limit. A full ring means nothing has been used. An agent with only one limit, like Grok, has a single ring.
 - Green means 50% or more is left, orange 20–50%, red less than 20%.
 - The white mark shows how much of the period's time is left. A ring that reaches past it will last until the reset.
 - A dot on an icon means a newer CLI version is available.
@@ -22,20 +18,20 @@ A small desktop widget that shows how much of your usage limits is left in Claud
 Hover over an icon to see the exact percentages, the reset times, your plan and the CLI version. From there you can also refresh the numbers (⟳) or update the CLI.
 
 <p align="center">
-  <img src="docs/screenshots/popup.png" alt="Popup with Codex's 5-hour and weekly limits and their reset times" width="340">
+  <img src="docs/screenshots/demo.gif" alt="Hovering over each agent's icon opens a popup with its limits and reset times" width="395">
 </p>
 
 ## Settings
 
-Drag the `•••` handle to move the widget. The tray icon's menu has *Manage agents…*, *Refresh now*, *Check for updates* and *Quit*.
+Drag the `•••` handle to move the widget. The tray icon's menu shows the widget's version and has *Manage agents…*, *Refresh now*, *Check for updates* and *Quit*.
 
-The first line of that menu shows the widget's version. The widget updates itself: it looks for a new release every few hours, installs it in the background and restarts. Turn off *Update automatically* in *Manage agents…* to stop that; *Check for updates* then installs a new version when you ask for it.
-
-*Manage agents…* opens a window where you choose which agents the widget shows and in what order, and where you can hide the widget, keep it on top, lay it out horizontally, start it with Windows and turn automatic updates on or off.
+*Manage agents…* opens a window where you choose which agents the widget shows and in what order. Under *Widget settings* in the same window you can hide the widget, keep it on top, lay it out in a row or a column, start it with Windows and turn automatic updates on or off.
 
 <p align="center">
   <img src="docs/screenshots/agents.png" alt="Agents window for choosing and ordering the agents the widget shows" width="360">
 </p>
+
+The widget updates itself: every few hours it looks for a new release, installs it in the background and restarts. With *Update automatically* turned off, it installs a new version only when you choose *Check for updates*.
 
 ## Installation
 
