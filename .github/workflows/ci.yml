@@ -1,10 +1,10 @@
-# Every push to main and every pull request: lint, test and build the installer, which is
+# Every push to master and every pull request: lint, test and build the installer, which is
 # kept as a build artifact. Releases are made by release.yml.
 name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [master]
   pull_request:
 
 concurrency:

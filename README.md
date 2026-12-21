@@ -23,11 +23,11 @@ Hover over an icon to see the exact percentages, the reset times, your plan and 
 
 ## Settings
 
-Drag the `•••` handle to move the widget. Everything else is in the tray icon's menu: refresh, show or hide the widget, keep it on top, horizontal layout and start with the system.
+Drag the `•••` handle to move the widget. The tray icon's menu has *Manage agents…*, *Refresh now*, *Start with system*, *Check for updates* and *Quit*.
 
-The first line of that menu shows the widget's version. The widget updates itself: it looks for a new release every few hours, installs it in the background and restarts. Untick *Update automatically* to stop that; *Check for updates* then installs a new version when you ask for it.
+The first line of that menu shows the widget's version. The widget updates itself: it looks for a new release every few hours, installs it in the background and restarts. Turn off *Update automatically* in *Manage agents…* to stop that; *Check for updates* then installs a new version when you ask for it.
 
-*Manage agents…* in the same menu lets you choose which agents the widget shows and in what order.
+*Manage agents…* opens a window where you choose which agents the widget shows and in what order, and where you can hide the widget, keep it on top, lay it out horizontally and turn automatic updates on or off.
 
 <p align="center">
   <img src="docs/screenshots/agents.png" alt="Agents window for choosing and ordering the agents the widget shows" width="360">

@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod gate;
+mod menuicons;
 mod net;
 mod providers;
 mod selfupdate;
@@ -13,9 +14,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
-use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
+use tauri::image::Image;
+use tauri::menu::{CheckMenuItem, IconMenuItem, Menu, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State, WebviewWindow, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State, Theme, WebviewWindow, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 
 const VERSION_CHECK_EVERY: Duration = Duration::from_secs(3600);
@@ -324,7 +326,7 @@ fn apply_version(p: &mut Provider, v: providers::VersionInfo) {
 
 struct SelfUpdate {
     /// The tray menu's first line: the version and what the last check found.
-    status: MenuItem<tauri::Wry>,
+    status: IconMenuItem<tauri::Wry>,
     /// A check (or download) is running.
     busy: AtomicBool,
     /// When the worker should check next (Unix seconds).
@@ -429,8 +431,8 @@ fn show_admin(app: &AppHandle) {
         return;
     }
     let mut b = tauri::WebviewWindowBuilder::new(app, "admin", tauri::WebviewUrl::App("admin.html".into()))
-        .title("AI Usage — Agents")
-        .inner_size(400.0, 520.0)
+        .title("AI Usage — Manage")
+        .inner_size(400.0, 760.0)
         .resizable(false)
         .maximizable(false)
         .center()
@@ -447,6 +449,73 @@ fn show_admin(app: &AppHandle) {
 #[tauri::command]
 async fn open_admin(app: AppHandle) {
     show_admin(&app);
+}
+
+/// The widget's switches in the agents window.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Settings {
+    visible: bool,
+    on_top: bool,
+    horizontal: bool,
+    auto_update: bool,
+}
+
+#[tauri::command]
+fn get_settings(state: State<Shared>) -> Settings {
+    settings_of(&state)
+}
+
+fn settings_of(s: &Shared) -> Settings {
+    let c = s.cfg.lock().unwrap();
+    Settings {
+        visible: !s.hidden.load(Ordering::Relaxed),
+        on_top: c.on_top,
+        horizontal: c.horizontal,
+        auto_update: c.auto_update != Some(false),
+    }
+}
+
+/// Turns one of the agents window's switches on or off and returns them all.
+#[tauri::command]
+fn set_setting(app: AppHandle, state: State<Shared>, key: String, on: bool) -> Settings {
+    match key.as_str() {
+        "visible" => set_visible(&app, on),
+        "onTop" => {
+            state.cfg.lock().unwrap().on_top = on;
+            state.save_cfg();
+            if let Some(w) = app.get_webview_window("main") {
+                apply_on_top(&w, on);
+            }
+        }
+        "horizontal" => {
+            state.cfg.lock().unwrap().horizontal = on;
+            state.save_cfg();
+            // The page re-lays itself out and reports the new size via set_stage.
+            let _ = app.emit("orientation", on);
+        }
+        "autoUpdate" => {
+            state.cfg.lock().unwrap().auto_update = Some(on);
+            state.save_cfg();
+        }
+        _ => {}
+    }
+    settings_of(&state)
+}
+
+/// Shows or hides the widget. The worker rests while it's hidden and catches up when it's
+/// back.
+fn set_visible(app: &AppHandle, on: bool) {
+    let s = app.state::<Shared>();
+    if s.hidden.swap(!on, Ordering::Relaxed) == !on {
+        return;
+    }
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = if on { w.show() } else { w.hide() };
+    }
+    if on {
+        let _ = s.wake_tx.send(false);
+    }
 }
 
 #[tauri::command]
@@ -819,29 +888,67 @@ fn on_moved(app: &AppHandle, x: i32, y: i32) {
 
 // ---------------------------------------------------------------- tray
 
+/// The tray items that carry a drawn icon, to repaint it when the system theme changes.
+struct TrayIcons(Vec<(IconMenuItem<tauri::Wry>, menuicons::Icon)>);
+
+/// A menu icon in the colour of the menu's text.
+fn menu_icon(icon: menuicons::Icon, theme: Theme) -> Image<'static> {
+    let ink = if theme == Theme::Light { [26, 26, 26] } else { [242, 242, 242] };
+    Image::new_owned(menuicons::render(icon, ink), menuicons::SIZE, menuicons::SIZE)
+}
+
+/// The tray menu follows the system's app theme, as the widget window (no theme of its
+/// own) does.
+fn system_theme(app: &AppHandle) -> Theme {
+    app.get_webview_window("main").and_then(|w| w.theme().ok()).unwrap_or(Theme::Light)
+}
+
+/// Repaints the tray's icons for a new system theme.
+fn retheme_tray(app: &AppHandle, theme: Theme) {
+    if let Some(icons) = app.try_state::<TrayIcons>() {
+        for (item, icon) in &icons.0 {
+            let _ = item.set_icon(Some(menu_icon(icon, theme)));
+        }
+    }
+}
+
+/// The app's own icon at menu size, for the version line: the exe's icon resource, which
+/// holds a 16×16 picture, so it isn't scaled down.
+#[cfg(windows)]
+fn app_menu_icon() -> Option<Image<'static>> {
+    Image::from_app_icon_resource(menuicons::SIZE).ok()
+}
+#[cfg(not(windows))]
+fn app_menu_icon() -> Option<Image<'static>> {
+    None
+}
+
+/// The tray menu: the version line, the agents window (which also holds the widget's
+/// switches), refresh, autostart, the widget's own update check and quit. Every item that
+/// isn't a checkbox has an icon.
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
-    let refresh = MenuItem::with_id(app, "refresh", "Refresh now", true, None::<&str>)?;
-    let manage = MenuItem::with_id(app, "manage", "Manage agents…", true, None::<&str>)?;
-    let show = CheckMenuItem::with_id(app, "show", "Show widget", true, true, None::<&str>)?;
+    let theme = system_theme(app);
+    let item = |id: &str, text: &str, icon: menuicons::Icon| {
+        IconMenuItem::with_id(app, id, text, true, Some(menu_icon(icon, theme)), None::<&str>)
+    };
+    let manage = item("manage", "Manage agents…", menuicons::MANAGE)?;
+    let refresh = item("refresh", "Refresh now", menuicons::REFRESH)?;
+    let check = item("check_update", "Check for updates", menuicons::UPDATE)?;
+    let quit = item("quit", "Quit", menuicons::QUIT)?;
     let auto_on = app.autolaunch().is_enabled().unwrap_or(false);
-    let on_top = app.state::<Shared>().cfg.lock().unwrap().on_top;
-    let top = CheckMenuItem::with_id(app, "on_top", "Keep on top", true, on_top, None::<&str>)?;
-    let horizontal = app.state::<Shared>().cfg.lock().unwrap().horizontal;
-    let horiz = CheckMenuItem::with_id(app, "horizontal", "Horizontal layout", true, horizontal, None::<&str>)?;
     let auto = CheckMenuItem::with_id(app, "autostart", "Start with system", true, auto_on, None::<&str>)?;
-    let auto_update = app.state::<Shared>().cfg.lock().unwrap().auto_update != Some(false);
-    let auto_upd = CheckMenuItem::with_id(app, "auto_update", "Update automatically", true, auto_update, None::<&str>)?;
-    let check = MenuItem::with_id(app, "check_update", "Check for updates", true, None::<&str>)?;
     let title = format!("AI Usage {}", selfupdate::VERSION);
-    let status = MenuItem::with_id(app, "status", &title, false, None::<&str>)?;
+    let status = IconMenuItem::with_id(app, "status", &title, false, app_menu_icon(), None::<&str>)?;
     let (sep, sep2, sep3) =
         (PredefinedMenuItem::separator(app)?, PredefinedMenuItem::separator(app)?, PredefinedMenuItem::separator(app)?);
-    let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-    let menu = Menu::with_items(
-        app,
-        &[&status, &sep, &manage, &refresh, &show, &top, &horiz, &auto, &sep2, &auto_upd, &check, &sep3, &quit],
-    )?;
+    let menu = Menu::with_items(app, &[&status, &sep, &manage, &refresh, &auto, &sep2, &check, &sep3, &quit])?;
     app.manage(SelfUpdate { status, busy: AtomicBool::new(false), next: AtomicI64::new(0) });
+    app.manage(TrayIcons(vec![
+        (manage, menuicons::MANAGE),
+        (refresh, menuicons::REFRESH),
+        (check, menuicons::UPDATE),
+        (quit, menuicons::QUIT),
+    ]));
 
     let mut tray = TrayIconBuilder::with_id("tray")
         .tooltip(&title)
@@ -850,60 +957,11 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         .on_menu_event(move |app, ev| match ev.id().as_ref() {
             "refresh" => refresh_all(app),
             "manage" => show_admin(app),
-            "show" => {
-                if let Some(w) = app.get_webview_window("main") {
-                    let visible = w.is_visible().unwrap_or(true);
-                    let _ = if visible { w.hide() } else { w.show() };
-                    let _ = show.set_checked(!visible);
-                    // The worker rests while the widget is hidden and catches up when it's back.
-                    let s = app.state::<Shared>();
-                    s.hidden.store(visible, Ordering::Relaxed);
-                    if !visible {
-                        let _ = s.wake_tx.send(false);
-                    }
-                }
-            }
-            "on_top" => {
-                let s = app.state::<Shared>();
-                let on = {
-                    let mut c = s.cfg.lock().unwrap();
-                    c.on_top = !c.on_top;
-                    c.on_top
-                };
-                s.save_cfg();
-                if let Some(w) = app.get_webview_window("main") {
-                    apply_on_top(&w, on);
-                }
-                let _ = top.set_checked(on);
-            }
-            "horizontal" => {
-                let s = app.state::<Shared>();
-                let on = {
-                    let mut c = s.cfg.lock().unwrap();
-                    c.horizontal = !c.horizontal;
-                    c.horizontal
-                };
-                s.save_cfg();
-                // The page re-lays itself out and reports the new size via set_stage.
-                let _ = app.emit("orientation", on);
-                let _ = horiz.set_checked(on);
-            }
             "autostart" => {
                 let al = app.autolaunch();
                 let on = al.is_enabled().unwrap_or(false);
                 let _ = if on { al.disable() } else { al.enable() };
                 let _ = auto.set_checked(al.is_enabled().unwrap_or(!on));
-            }
-            "auto_update" => {
-                let s = app.state::<Shared>();
-                let on = {
-                    let mut c = s.cfg.lock().unwrap();
-                    let on = c.auto_update == Some(false);
-                    c.auto_update = Some(on);
-                    on
-                };
-                s.save_cfg();
-                let _ = auto_upd.set_checked(on);
             }
             "check_update" => check_self(app, true),
             "quit" => app.exit(0),
@@ -925,6 +983,8 @@ fn main() {
             refresh,
             set_agents,
             open_admin,
+            get_settings,
+            set_setting,
             run_update,
             plan_stage,
             set_stage,
@@ -961,8 +1021,11 @@ fn main() {
         })
         .on_window_event(|window, event| {
             // Only the widget's own position is remembered, not the agents window's.
-            if let (WindowEvent::Moved(p), "main") = (event, window.label()) {
-                on_moved(window.app_handle(), p.x, p.y);
+            match (event, window.label()) {
+                (WindowEvent::Moved(p), "main") => on_moved(window.app_handle(), p.x, p.y),
+                // The agents window has a fixed dark theme; the widget's follows the system.
+                (WindowEvent::ThemeChanged(t), "main") => retheme_tray(window.app_handle(), *t),
+                _ => {}
             }
         })
         .run(tauri::generate_context!())

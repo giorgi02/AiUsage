@@ -2,7 +2,7 @@
 <html>
 <head>
   <meta charset="utf-8">
-  <title>AI Usage — Agents</title>
+  <title>AI Usage — Manage</title>
   <link rel="stylesheet" href="admin.css">
 </head>
 <body>
@@ -17,6 +17,19 @@
   <section>
     <h2>Available</h2>
     <div id="off" class="list"></div>
+  </section>
+  <section>
+    <h2>Widget</h2>
+    <div id="settings" class="group">
+      <label class="row"><span class="txt"><b>Show widget</b><span>Nothing is fetched while it is hidden</span></span>
+        <input type="checkbox" class="sw" data-key="visible" disabled></label>
+      <label class="row"><span class="txt"><b>Keep on top</b><span>Float above other windows instead of the desktop</span></span>
+        <input type="checkbox" class="sw" data-key="onTop" disabled></label>
+      <label class="row"><span class="txt"><b>Horizontal layout</b><span>Icons in a row instead of a column</span></span>
+        <input type="checkbox" class="sw" data-key="horizontal" disabled></label>
+      <label class="row"><span class="txt"><b>Update automatically</b><span>Install new versions of AI Usage on their own</span></span>
+        <input type="checkbox" class="sw" data-key="autoUpdate" disabled></label>
+    </div>
   </section>
   <footer>Changes apply right away.</footer>
   <script src="admin.js"></script>

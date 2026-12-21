@@ -164,4 +164,56 @@ button:focus-visible { outline: 2px solid var(--acc); outline-offset: 1px; }
   font-size: 12px;
 }
 
+/* The widget's switches: one card, a row per setting. */
+.group {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  overflow: hidden;
+}
+.row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 48px;
+  padding: 7px 12px 7px 14px;
+  cursor: pointer;
+  transition: background 0.12s;
+}
+.row + .row { border-top: 1px solid var(--line); }
+.row:hover { background: var(--card-hi); }
+.txt { flex: 1; min-width: 0; }
+.txt b { display: block; font-size: 13px; font-weight: 600; }
+.txt span { display: block; color: var(--dim); font-size: 11.5px; }
+
+.sw {
+  appearance: none;
+  -webkit-appearance: none;
+  flex: none;
+  position: relative;
+  width: 36px;
+  height: 20px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.12);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  cursor: pointer;
+}
+.sw::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--dim);
+}
+/* Animated only once the first state is shown, so the window doesn't open mid-slide. */
+.ready .sw { transition: background 0.16s, border-color 0.16s; }
+.ready .sw::after { transition: transform 0.16s ease, background 0.16s; }
+.sw:checked { background: var(--acc); border-color: var(--acc); }
+.sw:checked::after { transform: translateX(16px); background: #fff; }
+.sw:focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; }
+.sw:disabled { opacity: 0.5; }
+
 footer { margin-top: 18px; color: var(--faint); font-size: 11px; text-align: center; }

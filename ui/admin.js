@@ -146,6 +146,34 @@ document.addEventListener('contextmenu', (e) => e.preventDefault());
 // out and drop on the desktop or into another app as a picture.
 document.addEventListener('dragstart', (e) => e.preventDefault());
 
+// ---- the widget's switches (show, on top, layout, self-updates)
+
+const switches = [...document.querySelectorAll('#settings .sw')];
+
+function showSettings(s) {
+  for (const sw of switches) {
+    sw.checked = !!s[sw.dataset.key];
+    sw.disabled = false;
+  }
+}
+
+document.getElementById('settings').addEventListener('change', async (e) => {
+  const sw = e.target.closest('.sw');
+  if (!sw) return;
+  // One change at a time; the answer is the backend's state, which the switches then show.
+  switches.forEach((x) => { x.disabled = true; });
+  try {
+    showSettings(await invoke('set_setting', { key: sw.dataset.key, on: sw.checked }));
+  } catch {
+    showSettings(await invoke('get_settings'));
+  }
+});
+
+invoke('get_settings').then((s) => {
+  showSettings(s);
+  requestAnimationFrame(() => requestAnimationFrame(() => document.getElementById('settings').classList.add('ready')));
+});
+
 listen('snapshot', (e) => {
   if (busy) return; // set_agents answers with the newest list itself
   providers = e.payload;
